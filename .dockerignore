@@ -1,0 +1,7 @@
+# Only send files needed to build the wheel.
+**
+!pyproject.toml
+!README.md
+!LICENSE
+!src/forgemind/*.py
+!src/forgemind/**/*.py

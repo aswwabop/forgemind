@@ -1,14 +1,41 @@
 [build-system]
-requires=["setuptools>=61"]
-build-backend="setuptools.build_meta"
+requires = ["setuptools>=61", "wheel"]
+build-backend = "setuptools.build_meta"
+
 [project]
-name="forgemind"
-version="0.1.0"
-description="One Muse controller managing many GPT expert agents"
-readme="README.md"
-license={text="Apache-2.0"}
-requires-python=">=3.10"
+name = "forgemind"
+version = "0.2.0"
+description = "Route, review and trace multi-agent tasks with a Python controller and SQLite"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+authors = [{ name = "ForgeMind contributors" }]
+requires-python = ">=3.10"
+dependencies = []
+keywords = ["agents", "orchestration", "llm", "sqlite", "cli"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+]
+
+[project.urls]
+Homepage = "https://github.com/aswwabop/forgemind"
+Repository = "https://github.com/aswwabop/forgemind"
+Issues = "https://github.com/aswwabop/forgemind/issues"
+Releases = "https://github.com/aswwabop/forgemind/releases"
+
 [project.scripts]
-forgemind="forgemind.cli:main"
+forgemind = "forgemind.cli:main"
+
 [tool.setuptools.packages.find]
-where=["src"]
+where = ["src"]
+include = ["forgemind", "forgemind.*"]
+namespaces = false

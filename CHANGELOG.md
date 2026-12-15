@@ -1,9 +1,8 @@
 # Changelog
 
-## Unreleased
+## [0.2.0](docs/releases/v0.2.0.md) · Phase 6 (unreleased)
 
-Changes in the working tree relative to `68e72e0`. The package version
-remains `0.1.0`.
+Changes in the working tree relative to `68e72e0`.
 
 ### Phase 1 · Behavior and compatibility
 
@@ -63,6 +62,26 @@ remains `0.1.0`.
   output and reusable JSON reports. Comparisons check success, review
   agreement and tokens per case, with an optional latency threshold.
 - Documented [lessons](docs/research/lessons.md) and a [Phase 6 proposal](docs/research/next-steps.md).
+
+### Phase 6.3 · Python read SDK
+
+- Added [`forgemind.client.Client`](docs/sdk.md) for immutable task, graph
+  and event reads with per-request timeouts, cursor checks and typed errors.
+  Run `python3 examples/read_client.py` offline using synthetic responses.
+- Fixed service reads returning HTTP 503 when no console assets are registered.
+
+### Phase 6.4 · Trusted observer plugins
+
+- Added an opt-in [plugin host](docs/plugins.md) with validated factories,
+  per-observer queues, redacted events and delivery, drop and error counts.
+  Run `python3 examples/terminal_counter.py` offline to count terminal transitions.
+
+### Phase 6 · Packaging and release
+
+- Added [install instructions](docs/install.md), `forgemind --version` and a
+  non-root Docker image with an offline demo and loopback console example.
+- CI checks the source and installed CLI. Matching version tags build a wheel
+  and source archive for GitHub Releases.
 
 ### Tests and documentation
 

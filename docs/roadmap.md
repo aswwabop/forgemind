@@ -1,7 +1,7 @@
 # ForgeMind roadmap
 
-The table describes the working tree. [Unreleased changes](../CHANGELOG.md)
-include work beyond the Phase 1 commits. The package version remains `0.1.0`.
+The table describes the working tree for [0.2.0](releases/v0.2.0.md).
+See the [changelog](../CHANGELOG.md) for compatibility notes.
 
 ## Implemented scope and remaining work
 
@@ -14,19 +14,22 @@ include work beyond the Phase 1 commits. The package version remains `0.1.0`.
 | [Sandbox extension](sandbox.md) | The Python router reserves seconds per dispatch. E2B has an HTTPS adapter with mocked transport tests. Local Linux execution is opt-in for trusted code. | Daytona is unavailable. Live provider behavior, cost reconciliation and deployment require separate validation. |
 | 5 · [Evaluation](evaluation.md) | Six scripted cases check exact outputs and verdicts. Baseline comparison flags regressions per case. | Live model quality, improvement proposals and adoption decisions are outside the harness. |
 
-## Proposed Phase 6
+## Phase 6 · Operator reads and plugins
+
+The [install guide](install.md) covers pip, pipx, Docker and offline checks.
+CI tests the installed CLI before tagged builds publish to GitHub Releases.
 
 Start with a single operator inspecting a known task or graph in a local
 console. Use the same versioned data contract for the console and Python SDK.
-Add host-selected plugins after the contract has compatibility tests.
+Host-selected observers receive the same redacted event fields.
 
-1. Define redacted read models, ordered history and error fixtures.
-2. Build the read-only service and console. Prove that a refresh after a missed event recovers the committed state.
-3. Ship the same reads through a Python client and check responses against the console fixtures.
-4. Exercise a trusted observer plugin offline. Keep tool registration, approval and execution under host control.
+1. The read model provides redacted snapshots and ordered history.
+2. The local service exposes read-only JSON. Verify console refresh after a missed event.
+3. The [Python SDK](sdk.md) reads tasks, graphs and paginated events. Tests compare decoded service responses with repository snapshots.
+4. [Trusted observers](plugins.md) use bounded queues and explicit host factories. The offline example counts terminal transitions. Tool registration and approval remain separate.
 5. Consider write operations separately after testing admission, ownership and duplicate requests.
 
 The [implementation plan](research/next-steps.md) proposes interfaces, tests
-and rollback steps. No Phase 6 server, client package or plugin loader ships
-in this tree. The [lessons](research/lessons.md) explain the failure cases
+and rollback steps. Automatic discovery and durable delivery remain out of scope.
+The [lessons](research/lessons.md) explain the failure cases
 behind this sequence. See [contributing](../CONTRIBUTING.md) for local checks.

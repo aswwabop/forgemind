@@ -4,11 +4,33 @@ import logging
 from collections.abc import Callable
 from copy import deepcopy
 from threading import Lock
+from types import MappingProxyType
 
 from .core.models import TaskEvent
 
 Listener = Callable[[TaskEvent], None]
 _log = logging.getLogger(__name__)
+
+
+# Match the entire reason. Even a known prefix may be followed by private text.
+_FAILURE_CODES = MappingProxyType({
+    "token budget exhausted": "token_budget_exhausted",
+    "time budget exhausted": "time_budget_exhausted",
+    "draft budget exhausted": "draft_budget_exhausted",
+    "revision budget exhausted": "revision_budget_exhausted",
+    "worker interrupted": "worker_interrupted",
+    "invalid worker result": "invalid_worker_result",
+    "expert gateway error": "expert_gateway_error",
+    "review gateway error": "review_gateway_error",
+    "summary gateway error": "summary_gateway_error",
+    "review rejected": "review_rejected",
+})
+
+
+def failure_code(payload: object) -> str:
+    """Use the same safe failure reasons for live and journaled events."""
+    reason = payload.get("reason") if type(payload) is dict else None
+    return _FAILURE_CODES.get(reason, "unknown") if type(reason) is str else "unknown"
 
 
 class EventBus:

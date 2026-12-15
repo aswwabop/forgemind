@@ -1,0 +1,4 @@
+include CHANGELOG.md CONTRIBUTING.md
+include Dockerfile .dockerignore docker-compose.yml
+include docs/*.md docs/releases/*.md docs/research/*.md
+include examples/*.py scripts/check_install.py tests/test_*.py

@@ -1,6 +1,20 @@
 # ForgeMind
 
-[中文](#中文) · [Quickstart](docs/quickstart.md) · [Configuration](docs/configuration.md) · [Security](docs/security.md)
+[中文](#中文) · [Install / 安装](docs/install.md) · [Quickstart](docs/quickstart.md) · [Configuration](docs/configuration.md) · [Security](docs/security.md)
+
+**Install from GitHub** with Git and an active Python 3.10+ virtual environment.
+
+**一条命令安装** 请先安装 Git 并激活 Python 3.10 或更高版本的虚拟环境。
+
+```bash
+pip install git+https://github.com/aswwabop/forgemind.git
+```
+
+Run an offline task / 离线运行一项任务
+
+```bash
+forgemind --db :memory: "design a cache layer"
+```
 
 One Muse controller routes text tasks to specialist agents, asks a separate
 reviewer to approve, request changes or reject each draft, and summarizes
@@ -19,8 +33,10 @@ The default workflow returns text and leaves project files alone.
 | 4 · [Tool policy](docs/policy-tools.md) | Grant per-agent permissions and audit calls | Execution requires an adapter and approval by default |
 | [Python sandbox](docs/sandbox.md) | Configure E2B or explicitly select local Linux execution | Router budget starts at zero. Local code has host access. Daytona is a stub |
 | 5 · [Evaluation](docs/evaluation.md) | Compare six offline cases with a saved baseline | Scripted replies measure workflow behavior only |
+| 6 · [Console](docs/releases/v0.2.0.md) and [Python SDK](docs/sdk.md) | Inspect tasks, dependency graphs and paginated events by ID | Read-only, single operator on loopback |
+| 6.4 · [Observer plugins](docs/plugins.md) | Count terminal transitions from redacted events | Trusted Python factories only. Bounded queues can drop events |
 
-Read the [engineering lessons](docs/research/lessons.md) and the proposed
+Read the [engineering lessons](docs/research/lessons.md) and the
 [Phase 6 console, SDK and plugin plan](docs/research/next-steps.md).
 
 ## Try it offline
@@ -42,7 +58,7 @@ changes between drafts.
 
 | Entry point | What to expect |
 | --- | --- |
-| CLI | One new task per invocation. Omit `--db` to keep history in `forgemind.db` in the current directory. |
+| CLI | One new task per prompt. Omit `--db` to keep history in `forgemind.db` in the current directory. Use `forgemind serve --help` for the local console. |
 | Python | `build_controller()` uses an in-memory database by default. Supply a gateway, database path or limits in code. |
 | Live model calls | `--live` sends data to a Responses-compatible endpoint. All default roles request model `mock`. See [model selection](docs/configuration.md) before using a provider. |
 
@@ -55,6 +71,7 @@ data out of prompts, saved history and captured terminal output.
 
 ```bash
 python3 examples/demo.py
+python3 examples/read_client.py
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 PYTHONPATH=src python3 -m forgemind.evaluation
 ```
@@ -76,6 +93,8 @@ ForgeMind 由一个 Muse 控制器根据关键词从五名专家中选择一名�
 | 第四阶段 · [工具策略](docs/policy-tools.md) | 宿主按专家授权并审计调用。执行需要适配器，默认还需人工批准。 |
 | [Python 沙箱](docs/sandbox.md) | 可配置 E2B 或显式选择本地 Linux 执行。默认时间预算为零。本地代码能访问宿主文件和网络。Daytona 尚未实现。 |
 | 第五阶段 · [评测](docs/evaluation.md) | 将六个离线用例与已保存的基线比较。脚本回复只能检验流程。 |
+| 第六阶段 · [控制台](docs/releases/v0.2.0.md)与 [Python SDK](docs/sdk.md) | 单个操作者可通过回环地址按 ID 只读查询任务、任务图和分页事件。 |
+| 6.4 · [观察者插件](docs/plugins.md) | 宿主显式注册可信的 Python 工厂，通过脱敏事件统计任务终态。队列满时会丢弃新通知。 |
 
 另见[工程经验](docs/research/lessons.md)和[第六阶段控制台、SDK 与插件规划](docs/research/next-steps.md)。
 
@@ -100,6 +119,7 @@ PYTHONPATH=src python3 -m forgemind --db :memory: "design a cache layer"
 
 ```bash
 python3 examples/demo.py
+python3 examples/read_client.py
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 PYTHONPATH=src python3 -m forgemind.evaluation
 ```

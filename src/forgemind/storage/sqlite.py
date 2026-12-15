@@ -4,7 +4,8 @@ import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from os import PathLike
-from typing import TypedDict
+from pathlib import Path
+from typing import NamedTuple, TypedDict
 
 from ..core.errors import ConcurrencyError
 from ..core.interfaces import TaskRecord
@@ -17,6 +18,7 @@ from ..core.models import (
     Usage,
     Verdict,
 )
+from ..events import failure_code
 from ..memory import SCHEMA as MEMORY_SCHEMA
 from ..memory import SqliteMemoryStore
 
@@ -43,10 +45,14 @@ CREATE TABLE IF NOT EXISTS reviews(
 """
 
 
-TASK_SELECT = """
-SELECT t.*, n.graph_id, n.deadline_at, n.retry_at, n.name, n.parents
-FROM tasks t LEFT JOIN graph_nodes n ON t.id=n.task_id
+# Preserve the Task row shape for _task without loading any private text into
+# operator reads. The scheduler and runtime continue to read the full row.
+_PUBLIC_TASK = """
+t.id, t.status, t.expert_id, t.attempts, t.revisions, t.version,
+t.usage_in, t.usage_out, t.created_at, t.updated_at,
+'' AS prompt, NULL AS result, NULL AS summary, NULL AS feedback
 """
+_TIMERS = "n.graph_id, n.deadline_at, n.retry_at"
 
 
 class EventEntry(TypedDict):
@@ -55,19 +61,60 @@ class EventEntry(TypedDict):
     payload: dict[str, object]
 
 
+MAX_EVENT_PAGE_SIZE = 200
+
+
+class GraphLimits(NamedTuple):
+    nodes: int
+    edges: int
+    size: int
+
+
+class GraphTooLarge(ValueError):
+    """The operator graph cannot fit in the requested read budget."""
+
+
+class EventRow(NamedTuple):
+    """Safe journal fields only, including for unknown failures."""
+
+    id: str
+    type: str
+    created_at: float
+    reason_code: str | None
+
+
+def _failure_code(raw: str | None) -> str:
+    if raw is None:
+        return "unknown"
+    try:
+        payload = json.loads(raw)
+    except (ValueError, RecursionError):
+        return "unknown"
+    return failure_code(payload)
+
+
 class SqliteTaskRepository:
     """Persist each snapshot, event and optional record in one transaction."""
 
     # commit serializes the snapshot immediately and checks the prior version.
     can_reuse_snapshot = True
 
-    def __init__(self, path: str | PathLike[str] = ":memory:") -> None:
-        self._conn = sqlite3.connect(path, check_same_thread=False)
+    def __init__(self, path: str | PathLike[str] = ":memory:", *, read_only: bool = False) -> None:
+        if read_only:
+            # Encode the entire filename, including any '?' or '#' in it.
+            path = Path(path).resolve(strict=True).as_uri() + "?mode=ro"
+        self._conn = sqlite3.connect(path, uri=read_only, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._lock = threading.Lock()
         self._active_graphs: set[str] = set()
         try:
             version = self._conn.execute("PRAGMA user_version").fetchone()[0]
+            if read_only:
+                if version != 1:
+                    raise ValueError("expected an existing ForgeMind v1 database")
+                self._conn.execute("PRAGMA query_only=ON")
+                self.memory = SqliteMemoryStore(self._conn, self._lock)
+                return
             if version not in (0, 1):
                 raise ValueError(
                     f"Unsupported ForgeMind database version {version}, expected 0 or 1"
@@ -142,27 +189,51 @@ class SqliteTaskRepository:
             with self._lock:
                 self._active_graphs.remove(graph_id)
 
-    def load_graph(self, graph_id: str) -> tuple[dict[str, Task], dict[str, list[str]]]:
+    def load_graph(
+        self, graph_id: str, *, redacted: bool = False, limits: GraphLimits | None = None,
+    ) -> tuple[dict[str, Task], dict[str, list[str]]]:
+        """Use one statement for the whole snapshot. Limit only operator reads."""
+        columns = _PUBLIC_TASK if redacted else "t.*"
+        tasks, parents = {}, {}
+        edges = size = 0
         with self._lock:
             rows = self._conn.execute(
-                "SELECT t.*, n.graph_id, n.deadline_at, n.retry_at, n.name, n.parents "
+                f"SELECT {columns}, {_TIMERS}, n.name, n.parents "
                 "FROM graph_nodes n LEFT JOIN tasks t ON t.id=n.task_id "
-                "WHERE n.graph_id=? ORDER BY n.name",
-                (graph_id,),
-            ).fetchall()
-        if not rows:
+                "WHERE n.graph_id=? ORDER BY n.name LIMIT ?",
+                (graph_id, -1 if limits is None else limits.nodes + 1),
+            )
+            try:
+                for row in rows:
+                    if limits is not None:
+                        # These fields alone give a lower bound on the JSON size.
+                        size += sum(len(row[k] or "") for k in ("id", "name", "expert_id"))
+                        if len(tasks) >= limits.nodes or size > limits.size:
+                            raise GraphTooLarge()
+                    if row["id"] is None:
+                        raise ValueError("missing graph task")
+                    links = json.loads(row["parents"])
+                    if not isinstance(links, list) or not all(type(p) is str for p in links):
+                        raise ValueError("invalid graph parents")
+                    if limits is not None:
+                        edges += len(links)
+                        size += sum(map(len, links))
+                        if edges > limits.edges or size > limits.size:
+                            raise GraphTooLarge()
+                    tasks[row["name"]] = self._task(row)
+                    parents[row["name"]] = links
+            finally:
+                rows.close()
+        if not tasks:
             raise KeyError(graph_id)
-        if any(row["id"] is None for row in rows):
-            raise ValueError("missing graph task")
-        return (
-            {row["name"]: self._task(row) for row in rows},
-            {row["name"]: json.loads(row["parents"]) for row in rows},
-        )
+        return tasks, parents
 
-    def get(self, task_id: str) -> Task:
+    def get(self, task_id: str, *, redacted: bool = False) -> Task:
+        columns = _PUBLIC_TASK if redacted else "t.*"
         with self._lock:
             row = self._conn.execute(
-                TASK_SELECT + " WHERE t.id=?", (task_id,)
+                f"SELECT {columns}, {_TIMERS} FROM tasks t "
+                "LEFT JOIN graph_nodes n ON t.id=n.task_id WHERE t.id=?", (task_id,)
             ).fetchone()
         if row is None:
             raise KeyError(task_id)
@@ -327,6 +398,47 @@ class SqliteTaskRepository:
             }
             for kind, actor, raw in rows
         ]
+
+    def event_window(
+        self, task_id: str, after_id: str | None, limit: int
+    ) -> tuple[int, tuple[EventRow, ...], bool] | None:
+        """Return version, redacted rows and lookahead, or None for an absent anchor."""
+        if type(limit) is not int or not 1 <= limit <= MAX_EVENT_PAGE_SIZE:
+            raise ValueError("invalid_limit")
+        # A single statement pins the version, task-scoped anchor and page to
+        # one snapshot, even across connections. Preserve tasks with no events.
+        # Select positions from the history index before fetching any payloads.
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT t.version, a.id AS anchor, e.rowid AS position,
+                       e.id, e.type, e.created_at,
+                       CASE WHEN e.type='task.failed' THEN e.payload END AS failure
+                FROM tasks t
+                LEFT JOIN task_events a ON a.id=:after AND a.task_id=t.id
+                LEFT JOIN task_events e ON e.rowid IN (
+                    SELECT h.rowid FROM task_events h
+                    WHERE h.task_id=t.id AND (:after IS NULL OR a.rowid IS NOT NULL)
+                      AND (:after IS NULL OR h.rowid>a.rowid)
+                    ORDER BY h.rowid LIMIT :count
+                )
+                WHERE t.id=:task ORDER BY e.rowid
+                """,
+                {"task": task_id, "after": after_id, "count": limit + 1},
+            ).fetchall()
+        if not rows:
+            raise KeyError(task_id)
+        if after_id is not None and rows[0]["anchor"] is None:
+            return None
+        events = tuple(
+            EventRow(
+                row["id"], row["type"], row["created_at"],
+                _failure_code(row["failure"]) if row["type"] == "task.failed" else None,
+            )
+            for row in rows[:limit]
+            if row["position"] is not None
+        )
+        return rows[0]["version"], events, len(rows) > limit
 
     def verdicts(self, task_id: str) -> tuple[Verdict, ...]:
         """Read committed decisions in insertion order, without review text."""

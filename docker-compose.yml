@@ -1,0 +1,28 @@
+services:
+  demo:
+    build: .
+    image: forgemind:0.2.0
+    pull_policy: never
+    command: ["--db", "/data/forgemind.db", "design a cache layer"]
+    network_mode: none
+    healthcheck:
+      disable: true
+    volumes:
+      - demo-data:/data
+
+  console:
+    image: forgemind:0.2.0
+    pull_policy: never
+    depends_on:
+      demo:
+        condition: service_completed_successfully
+    # Share Linux host loopback so local clients can reach the 127.0.0.1 listener.
+    network_mode: host
+    command: ["serve", "--db", "/data/forgemind.db"]
+    environment:
+      - FORGEMIND_OPERATOR_TOKEN
+    volumes:
+      - demo-data:/data
+
+volumes:
+  demo-data:
