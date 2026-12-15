@@ -1,0 +1,14 @@
+[build-system]
+requires=["setuptools>=61"]
+build-backend="setuptools.build_meta"
+[project]
+name="forgemind"
+version="0.1.0"
+description="One Muse controller managing many GPT expert agents"
+readme="README.md"
+license={text="Apache-2.0"}
+requires-python=">=3.10"
+[project.scripts]
+forgemind="forgemind.cli:main"
+[tool.setuptools.packages.find]
+where=["src"]
