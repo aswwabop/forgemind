@@ -17,7 +17,7 @@ Memory expiry hides records from retrieval while leaving bytes on disk.
 | Destination | Contents and precautions |
 | --- | --- |
 | Process and shell | CLI prompts are command arguments and may appear in process listings and shell history. Use synthetic inputs when demonstrating a problem. |
-| SQLite | The CLI defaults to a local file. Prompts, drafts, review rationale, feedback, summaries and event payloads can persist. Protect the database, WAL and shared-memory files, and backups. |
+| SQLite | The CLI defaults to a local file. Prompts, drafts, review rationale, feedback, summaries and event payloads can persist. Newly created databases use owner-only permissions. Protect existing database files, WAL and shared-memory files, and backups. |
 | Standard output | The CLI prints result and summary fields even on failed tasks. Check captured logs before sharing them. |
 | Mock gateway | Requests remain in the instance's `calls` list. The fallback worker echoes part of the prompt. |
 | HTTP endpoint | The configured service receives the system prompt and user input. Later calls can include draft text or reviewer feedback. Check the service's retention policy before sending data. |
@@ -35,9 +35,10 @@ storage. Shell history, terminal logs and remote processing are separate.
   Python caller. Keep it out of prompts, source files and database paths.
   The HTTP adapter stores the key on the instance and sends it in the
   Authorization header. The task schema has no dedicated key field.
-- Verify the effective base URL before enabling HTTP. The adapter accepts a
-  caller-supplied URL and does not enforce HTTPS. Use a trusted HTTPS service
-  for real credentials. See [configuration](configuration.md) for precedence.
+- Remote model endpoints must use HTTPS. Plain HTTP is allowed only for
+  `localhost` or a loopback IP address. The gateway rejects redirects, embedded
+  URL credentials, queries and fragments before sending the bearer key. See
+  [configuration](configuration.md) for endpoint precedence.
 - The repository ignores `.env`, `*.db`, `*.db-wal` and `*.db-shm`. Custom
   filenames may still appear in version control. Inspect changes before sharing.
 

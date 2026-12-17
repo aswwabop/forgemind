@@ -1,5 +1,8 @@
 # Final gate 2 · December 15, 2026
 
+> Historical snapshot. This decision covers the Phase 1–5 checkout reviewed
+> below. Later working tree changes, including Phase 6, require their own review.
+
 **GO for public source publication of this working tree.** No known high or
 medium findings remain within the offline review. The decision covers the
 Phase 1–4 implementation, sandbox extension and Phase 5 evaluation present

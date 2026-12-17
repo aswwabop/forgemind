@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "forgemind"
-version = "0.2.0"
+version = "0.3.0"
 description = "Route, review and trace multi-agent tasks with a Python controller and SQLite"
 readme = "README.md"
 license = { text = "Apache-2.0" }

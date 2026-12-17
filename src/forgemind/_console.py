@@ -23,7 +23,8 @@ _HTML = """<!doctype html>
 </form>
 <noscript>Enable JavaScript to use the local console.</noscript>
 <div class="bar tools"><span id="message" role="status">The token stays in this tab until you lock or leave.</span>
-<span id="updated"></span><button id="refresh" hidden>Refresh</button></div>
+<span id="updated"></span><button id="refresh" type="button" hidden>Refresh</button>
+<button id="load-more" type="button" hidden>Load more events</button></div>
 <section id="result" aria-label="Snapshot"></section>
 </main></body></html>"""
 
@@ -75,3 +76,215 @@ summary {cursor:pointer;color:#006650;font-weight:600;padding:.5rem 0}
 ul {padding-left:1.3rem}
 @media(max-width:600px){form>* {width:100%}header span {display:none}.tools {gap:.5rem}}
 """
+
+_JS = r"""
+(() => {
+  const form = document.querySelector('#lookup');
+  const kind = document.querySelector('#kind');
+  const key = document.querySelector('#key');
+  const tokenInput = document.querySelector('#token');
+  const credential = document.querySelector('#credential');
+  const result = document.querySelector('#result');
+  const message = document.querySelector('#message');
+  const updated = document.querySelector('#updated');
+  const clear = document.querySelector('#clear');
+  const refresh = document.querySelector('#refresh');
+  const loadMore = document.querySelector('#load-more');
+  let token = '';
+  let current = null;
+  let cursor = null;
+  let generation = 0;
+  let controller = null;
+  let loadingMore = null;
+
+  function invalidate() {
+    const gen = ++generation;
+    if (controller) controller.abort();
+    controller = null;
+    loadingMore = null;
+    return gen;
+  }
+
+  function element(tag, text, className) {
+    const node = document.createElement(tag);
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    if (className) node.className = className;
+    return node;
+  }
+
+  function table(headers, rows, caption) {
+    const wrapper = element('div', null, 'scroll');
+    const output = element('table');
+    output.append(element('caption', caption));
+    const head = element('thead');
+    const headRow = element('tr');
+    headers.forEach((label) => headRow.append(element('th', label)));
+    head.append(headRow);
+    output.append(head);
+    const body = element('tbody');
+    rows.forEach((values) => {
+      const row = element('tr');
+      values.forEach((value) => row.append(element('td', value)));
+      body.append(row);
+    });
+    output.append(body);
+    wrapper.append(output);
+    return wrapper;
+  }
+
+  function metadata(items) {
+    const list = element('dl', null, 'meta');
+    items.forEach(([label, value]) => {
+      list.append(element('dt', label), element('dd', value ?? '—'));
+    });
+    return list;
+  }
+
+  async function get(path, signal, tokenValue, gen) {
+    const response = await fetch(path, {
+      headers: { Authorization: `Bearer ${tokenValue}`, Accept: 'application/json' },
+      cache: 'no-store',
+      credentials: 'same-origin',
+      signal
+    });
+    if (gen !== generation) return;
+    if (!response.ok) throw new Error(response.status === 401 ? 'Operator token rejected.' : `Request failed (${response.status}).`);
+    const data = await response.json();
+    if (gen !== generation) return;
+    return data;
+  }
+
+  function renderTask(task) {
+    result.replaceChildren(element('h2', 'Task snapshot'));
+    result.append(metadata([
+      ['Task ID', task.id], ['Status', task.status], ['Version', task.version],
+      ['Expert', task.expert_id], ['Attempts', task.attempts], ['Revisions', task.revisions],
+      ['Input tokens', task.input_tokens], ['Output tokens', task.output_tokens],
+      ['Deadline', task.deadline_at], ['Retry at', task.retry_at]
+    ]));
+    result.append(table(
+      ['Event ID', 'Type', 'Time', 'Reason'], [], 'Task events'
+    ));
+  }
+
+  function appendEvents(events) {
+    const body = result.querySelector('table:last-of-type tbody');
+    events.forEach((event) => {
+      const row = element('tr');
+      [event.id, event.type, event.created_at, event.reason_code].forEach((value) => {
+        row.append(element('td', value ?? '—'));
+      });
+      body.append(row);
+    });
+  }
+
+  async function readEvents(gen, id, cursorValue, signal, tokenValue) {
+    if (gen !== generation) return;
+    const params = new URLSearchParams({ limit: '50' });
+    if (cursorValue) params.set('cursor', cursorValue);
+    const page = await get(`/v1/tasks/${encodeURIComponent(id)}/events?${params}`, signal, tokenValue, gen);
+    if (gen !== generation) return;
+    appendEvents(page.events);
+    cursor = page.next_cursor;
+    loadMore.hidden = !cursor;
+    updated.textContent = `Events read at task version ${page.task_version}`;
+  }
+
+  async function lookup(queryKind, id, tokenValue) {
+    if (!['task', 'graph'].includes(queryKind) || !id || !tokenValue) return;
+    const gen = invalidate();
+    if (gen !== generation) return;
+    token = tokenValue;
+    current = { kind: queryKind, id };
+    controller = new AbortController();
+    const { signal } = controller;
+    credential.hidden = true;
+    clear.hidden = false;
+    refresh.hidden = false;
+    message.textContent = 'Loading snapshot…';
+    updated.textContent = '';
+    result.replaceChildren();
+    cursor = null;
+    loadMore.hidden = true;
+    loadMore.disabled = false;
+    try {
+      if (queryKind === 'graph') {
+        const params = new URLSearchParams({ graph_id: id });
+        const graph = await get(`/v1/graph?${params}`, signal, tokenValue, gen);
+        if (gen !== generation) return;
+        result.append(element('h2', `Graph ${graph.graph_id}`));
+        result.append(table(
+          ['Node', 'Prerequisites', 'Task ID', 'Status', 'Expert', 'Version', 'Attempts', 'Retry at'],
+          graph.nodes.map((node) => [node.name, node.parents.join(', ') || '—', node.task.id,
+            node.task.status, node.task.expert_id, node.task.version, node.task.attempts, node.task.retry_at]),
+          'Graph nodes'
+        ));
+        message.textContent = `Loaded ${graph.nodes.length} nodes.`;
+      } else {
+        const task = await get(`/v1/tasks/${encodeURIComponent(id)}`, signal, tokenValue, gen);
+        if (gen !== generation) return;
+        renderTask(task);
+        await readEvents(gen, id, null, signal, tokenValue);
+        if (gen !== generation) return;
+        message.textContent = 'Snapshot loaded.';
+      }
+    } catch (error) {
+      if (gen !== generation || error?.name === 'AbortError') return;
+      message.textContent = error instanceof Error ? error.message : 'Request failed.';
+      if (!result.childNodes.length) result.append(element('p', 'No snapshot is available.'));
+    }
+  }
+
+  form.addEventListener('submit', (event) => {
+    event.preventDefault();
+    lookup(kind.value, key.value, tokenInput.value);
+  });
+  refresh.addEventListener('click', () => lookup(current?.kind, current?.id, token));
+  loadMore.addEventListener('click', async () => {
+    const gen = generation;
+    if (!current || current.kind !== 'task' || !cursor || !controller || loadMore.hidden || loadingMore === gen) return;
+    const { id } = current;
+    const cursorValue = cursor;
+    const tokenValue = token;
+    const { signal } = controller;
+    if (gen !== generation) return;
+    loadingMore = gen;
+    loadMore.disabled = true;
+    try {
+      await readEvents(gen, id, cursorValue, signal, tokenValue);
+      if (gen !== generation) return;
+      message.textContent = 'Snapshot loaded.';
+    } catch (error) {
+      if (gen !== generation || error?.name === 'AbortError') return;
+      message.textContent = error instanceof Error ? error.message : 'Request failed.';
+    } finally {
+      if (gen === generation && loadingMore === gen) {
+        loadingMore = null;
+        loadMore.disabled = false;
+      }
+    }
+  });
+  clear.addEventListener('click', () => {
+    const gen = invalidate();
+    if (gen !== generation) return;
+    token = '';
+    current = null;
+    cursor = null;
+    tokenInput.value = '';
+    credential.hidden = false;
+    clear.hidden = true;
+    refresh.hidden = true;
+    loadMore.hidden = true;
+    loadMore.disabled = false;
+    result.replaceChildren();
+    updated.textContent = '';
+    message.textContent = 'Locked. The token was cleared from this tab.';
+  });
+})();
+"""
+
+ASSETS = {
+    "/": (_HTML.encode("utf-8"), "text/html; charset=utf-8"),
+    "/console.css": (_CSS.encode("utf-8"), "text/css; charset=utf-8"),
+    "/console.js": (_JS.encode("utf-8"), "text/javascript; charset=utf-8"),
+}

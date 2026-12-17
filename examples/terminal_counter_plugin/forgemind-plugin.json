@@ -1,0 +1,40 @@
+{
+  "capabilities": {
+    "requested": [],
+    "required": []
+  },
+  "description": "Counts terminal task transitions (migrated example plugin)",
+  "entrypoint": "terminal_counter.plugin:build",
+  "event_types": [
+    "task.completed",
+    "task.failed",
+    "task.cancelled"
+  ],
+  "forgemind_requires": ">=0.2.0,<1.0.0",
+  "isolation": {
+    "minimum": "subprocess",
+    "supported": [
+      "subprocess",
+      "container"
+    ]
+  },
+  "kind": "observer",
+  "license": "Apache-2.0",
+  "observer_api": {
+    "major": 1,
+    "max_minor": 0,
+    "min_minor": 0
+  },
+  "plugin_id": "terminal-counter",
+  "python_requires": ">=3.10",
+  "resources": {
+    "cpu_seconds": 2,
+    "disk_mib": 64,
+    "memory_mib": 256,
+    "output_bytes": 65536,
+    "pids": 16,
+    "wall_seconds": 5
+  },
+  "schema_version": 1,
+  "version": "1.0.0"
+}
