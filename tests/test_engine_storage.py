@@ -1,4 +1,6 @@
 import sqlite3
+import os
+import stat
 import tempfile
 import unittest
 from pathlib import Path
@@ -93,6 +95,16 @@ class EngineTests(unittest.TestCase):
 
 
 class StorageTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "posix", "POSIX file modes only")
+    def test_new_database_is_private_before_open(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "private.db"
+            repo = SqliteTaskRepository(path)
+            try:
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            finally:
+                repo.close()
+
     def setUp(self) -> None:
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)

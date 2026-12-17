@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 import re
 import sqlite3
@@ -42,6 +43,149 @@ CREATE TABLE IF NOT EXISTS memories(
 CREATE INDEX IF NOT EXISTS memory_lookup ON memories(layer,key,expires_at);
 CREATE INDEX IF NOT EXISTS memory_expiry ON memories(layer,expires_at);
 """
+
+# v1/v2 keep the original declaration verbatim. In v3 parent_id is historical
+# lineage; ownership belongs to the cascading sidecars below.
+V3_MEMORY_SCHEMA = SCHEMA.replace("parent_id TEXT REFERENCES memories(id)", "parent_id TEXT")
+MEMORY_COLUMNS = (
+    "id", "layer", "key", "content", "author", "source", "created_at",
+    "expires_at", "verifier", "evidence", "verified_at", "confidence", "parent_id",
+)
+MEMORY_CONFIG_VERSION = "phase8-memory-v1"
+LEGACY_SOURCE_CLASS = "legacy/unbound"
+LEGACY_POLICY_VERSION = "legacy-v1"
+
+V3_SIDECAR_SCHEMA = """
+CREATE TABLE memory_collection(
+ id INTEGER PRIMARY KEY CHECK(id=1),
+ generation INTEGER NOT NULL CHECK(generation>=0), config_version TEXT NOT NULL);
+CREATE TABLE memory_meta(
+ memory_id TEXT PRIMARY KEY REFERENCES memories(id) ON DELETE CASCADE,
+ content_digest TEXT NOT NULL, revision INTEGER NOT NULL CHECK(revision>=0),
+ state TEXT NOT NULL CHECK(state IN ('active','quarantined','superseded','tombstoned')),
+ source_class TEXT NOT NULL, policy_version TEXT NOT NULL, purge_after REAL,
+ review_due_at REAL, deleted_at REAL,
+ conflict_pending INTEGER NOT NULL CHECK(conflict_pending IN (0,1)));
+CREATE TABLE memory_assessments(
+ memory_id TEXT PRIMARY KEY REFERENCES memories(id) ON DELETE CASCADE,
+ content_digest TEXT NOT NULL, principal_id TEXT NOT NULL, author_principal_id TEXT NOT NULL,
+ evidence_digest TEXT NOT NULL, evidence_kind TEXT NOT NULL,
+ principal_binding TEXT NOT NULL CHECK(principal_binding IN ('host_bound','legacy_unbound')),
+ verifier_profile TEXT, assessed_at REAL NOT NULL,
+ CHECK(principal_binding<>'host_bound' OR principal_id<>author_principal_id));
+CREATE TABLE memory_relations(
+ id TEXT PRIMARY KEY, left_id TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
+ right_id TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
+ kind TEXT NOT NULL CHECK(kind IN ('contradicts','supersedes','duplicates')),
+ reviewer_principal TEXT NOT NULL, evidence_ref TEXT NOT NULL, created_at REAL NOT NULL,
+ CHECK(left_id<>right_id), UNIQUE(left_id,right_id,kind));
+CREATE TABLE memory_deletions(
+ request_id TEXT NOT NULL, memory_id TEXT NOT NULL, deleted_at REAL NOT NULL,
+ mode TEXT NOT NULL CHECK(mode IN ('tombstone','erase')), reason_code TEXT NOT NULL,
+ purge_completed_at REAL, PRIMARY KEY(request_id,memory_id));
+CREATE INDEX memory_meta_visibility ON memory_meta(state,source_class,memory_id);
+CREATE INDEX memory_meta_purge ON memory_meta(purge_after,memory_id);
+CREATE INDEX memory_verified_time ON memories(layer,verified_at,confidence,id);
+CREATE INDEX memory_source_time ON memories(source,created_at,id);
+CREATE INDEX memory_relation_right ON memory_relations(right_id,kind);
+"""
+
+# Optional v3 derivative. Keep complete statements (triggers contain ';') so
+# callers can execute every DDL statement inside their own transaction.
+LEXICAL_PROFILE = "phase8-lexical-nfc-casefold-v1"
+LEXICAL_TOKENIZER = "unicode61 remove_diacritics 0"
+FTS_SCHEMA = (
+    "CREATE TABLE memory_fts_docs("
+    "memory_id TEXT PRIMARY KEY REFERENCES memories(id) ON DELETE CASCADE,"
+    "key_text TEXT NOT NULL, content_text TEXT NOT NULL)",
+    "CREATE VIRTUAL TABLE memory_fts USING fts5("
+    "key_text,content_text,content='memory_fts_docs',content_rowid='rowid',"
+    "tokenize='unicode61 remove_diacritics 0')",
+    "CREATE TRIGGER memory_fts_ai AFTER INSERT ON memory_fts_docs BEGIN "
+    "INSERT INTO memory_fts(rowid,key_text,content_text) "
+    "VALUES (new.rowid,new.key_text,new.content_text); END",
+    "CREATE TRIGGER memory_fts_ad AFTER DELETE ON memory_fts_docs BEGIN "
+    "INSERT INTO memory_fts(memory_fts,rowid,key_text,content_text) "
+    "VALUES ('delete',old.rowid,old.key_text,old.content_text); END",
+    "CREATE TRIGGER memory_fts_au AFTER UPDATE ON memory_fts_docs BEGIN "
+    "INSERT INTO memory_fts(memory_fts,rowid,key_text,content_text) "
+    "VALUES ('delete',old.rowid,old.key_text,old.content_text); "
+    "INSERT INTO memory_fts(rowid,key_text,content_text) "
+    "VALUES (new.rowid,new.key_text,new.content_text); END",
+    "CREATE TABLE memory_index_state("
+    "id INTEGER PRIMARY KEY CHECK(id=1),profile TEXT NOT NULL,"
+    "indexed_generation INTEGER NOT NULL CHECK(indexed_generation>=0))",
+)
+
+
+def _lexical_normalize(text: str) -> str:
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFC", text).casefold())
+
+
+def _index_enabled(conn: sqlite3.Connection) -> bool:
+    # Never cache this: another connection may enable/disable the derivative.
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_index_state'"
+    ).fetchone() is not None
+
+
+def _sync_index_rows(conn: sqlite3.Connection, ids: tuple[str, ...]) -> None:
+    """Called under the owner's transaction, after canonical/meta changes."""
+    if not _index_enabled(conn):
+        return
+    for memory_id in ids:
+        row = conn.execute(
+            "SELECT m.key,m.content FROM memories m JOIN memory_meta meta "
+            "ON meta.memory_id=m.id WHERE m.id=? AND meta.state='active'",
+            (memory_id,),
+        ).fetchone()
+        if row is None:
+            conn.execute("DELETE FROM memory_fts_docs WHERE memory_id=?", (memory_id,))
+        else:
+            conn.execute(
+                "INSERT INTO memory_fts_docs(memory_id,key_text,content_text) VALUES (?,?,?) "
+                "ON CONFLICT(memory_id) DO UPDATE SET "
+                "key_text=excluded.key_text,content_text=excluded.content_text",
+                (memory_id, _lexical_normalize(row[0]), _lexical_normalize(row[1])),
+            )
+
+
+def _advance_memory_generation(conn: sqlite3.Connection) -> None:
+    # A known-stale derivative must remain stale until an explicit rebuild.
+    if _index_enabled(conn):
+        conn.execute(
+            "UPDATE memory_index_state SET indexed_generation=indexed_generation+1 "
+            "WHERE id=1 AND indexed_generation="
+            "(SELECT generation FROM memory_collection WHERE id=1)"
+        )
+    conn.execute("UPDATE memory_collection SET generation=generation+1 WHERE id=1")
+
+
+def _exact_digest(text: str) -> str:
+    # Equivalent to memory_service.content_digest's hash, without its ingress
+    # validation: migration preserves even legacy raw-SQL text. Importing the
+    # service here would introduce a cycle (the service imports Layer).
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _insert_meta(conn: sqlite3.Connection, item: Memory, state: str = "active") -> None:
+    conn.execute(
+        "INSERT INTO memory_meta(memory_id,content_digest,revision,state,source_class,"
+        "policy_version,purge_after,review_due_at,deleted_at,conflict_pending) "
+        "VALUES (?,?,0,?,?,?,?,NULL,NULL,0)",
+        (item.id, _exact_digest(item.content), state, LEGACY_SOURCE_CLASS,
+         LEGACY_POLICY_VERSION, item.expires_at),
+    )
+
+
+def _insert_legacy_assessment(conn: sqlite3.Connection, item: Memory) -> None:
+    conn.execute(
+        "INSERT INTO memory_assessments(memory_id,content_digest,principal_id,"
+        "author_principal_id,evidence_digest,evidence_kind,principal_binding,"
+        "verifier_profile,assessed_at) VALUES (?,?,?,?,?,'legacy','legacy_unbound',NULL,?)",
+        (item.id, _exact_digest(item.content), item.verifier, item.author,
+         _exact_digest(item.evidence), item.verified_at),
+    )
 
 
 @dataclass(frozen=True)
@@ -90,14 +234,15 @@ def _text(value: str, limit: int = 512) -> str:
 
 
 def _identity(value: str) -> str:
-    return _text(" ".join(_text(value).casefold().split()))
+    normalized = unicodedata.normalize("NFC", _text(value)).casefold()
+    return _text(unicodedata.normalize("NFC", " ".join(normalized.split())))
 
 
 def _independent(author: str, verifier: str | None) -> bool:
-    # Compare case-folded identifiers without changing persisted keys.
+    # Canonically equivalent and case-fold-equivalent identities are the same.
     return verifier is not None and unicodedata.normalize(
-        "NFC", author
-    ) != unicodedata.normalize("NFC", verifier)
+        "NFC", author.casefold()
+    ) != unicodedata.normalize("NFC", verifier.casefold())
 
 
 def _expiry(now: float, ttl: float) -> float:
@@ -126,6 +271,14 @@ class SqliteMemoryStore:
         self._conn = connection
         self._lock = lock
 
+    def _is_v3(self) -> bool:
+        # Probe inside the caller's lock/transaction, so another repository's
+        # explicit migration is also observed by an already-open store.
+        return self._conn.execute("PRAGMA user_version").fetchone()[0] == 3
+
+    def _advance_generation(self) -> None:
+        _advance_memory_generation(self._conn)
+
     @contextmanager
     def _write(self) -> Iterator[float]:
         with self._lock, self._conn:
@@ -133,8 +286,12 @@ class SqliteMemoryStore:
             yield time.time()
 
     def _get(self, memory_id: str, now: float) -> Memory:
+        visibility = (
+            " AND EXISTS (SELECT 1 FROM memory_meta WHERE memory_id=memories.id AND state='active')"
+            if self._is_v3() else ""
+        )
         row = self._conn.execute(
-            "SELECT * FROM memories WHERE id=? AND (expires_at IS NULL OR expires_at>?)",
+            "SELECT * FROM memories WHERE id=? AND (expires_at IS NULL OR expires_at>?)" + visibility,
             (memory_id, now),
         ).fetchone()
         if row is None:
@@ -149,6 +306,9 @@ class SqliteMemoryStore:
         self, scope: str, params: tuple[str, ...], now: float
     ) -> sqlite3.Cursor:
         # Disjoint ranges let SQLite seek past expired history in one snapshot.
+        if self._is_v3():
+            scope += (" AND EXISTS (SELECT 1 FROM memory_meta "
+                      "WHERE memory_id=memories.id AND state='active')")
         select = f"SELECT * FROM memories WHERE {scope} AND expires_at"
         return self._conn.execute(
             f"{select} IS NULL UNION ALL {select}>?", (*params, *params, now)
@@ -177,6 +337,19 @@ class SqliteMemoryStore:
             ":verifier,:evidence,:verified_at,:confidence,:parent_id)",
             vars(item),
         )
+        if self._is_v3():
+            _insert_meta(self._conn, item)
+            if item.parent_id is not None:
+                copied = self._conn.execute(
+                    "INSERT INTO memory_assessments SELECT ?,content_digest,principal_id,"
+                    "author_principal_id,evidence_digest,evidence_kind,principal_binding,"
+                    "verifier_profile,assessed_at FROM memory_assessments WHERE memory_id=?",
+                    (item.id, item.parent_id),
+                )
+                if copied.rowcount != 1:
+                    raise ValueError("promotion requires a parent assessment")
+            _sync_index_rows(self._conn, (item.id,))
+            self._advance_generation()
         return item
 
     def remember(
@@ -232,7 +405,11 @@ class SqliteMemoryStore:
                 "UPDATE memories SET verifier=?, evidence=?, verified_at=?, confidence=? WHERE id=?",
                 (verifier, evidence, now, confidence, item.id),
             )
-            return self._get(item.id, now)
+            verified = self._get(item.id, now)
+            if self._is_v3():
+                _insert_legacy_assessment(self._conn, verified)
+                self._advance_generation()
+            return verified
 
     def promote(
         self, memory_id: str, layer: Layer, *, ttl: float | None = None

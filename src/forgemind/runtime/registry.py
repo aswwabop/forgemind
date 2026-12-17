@@ -1,7 +1,7 @@
 from collections.abc import Iterable
 from dataclasses import replace
 
-from ..core.models import ExpertSpec
+from ..core.models import ExpertSpec, FrozenExpert
 
 DEFAULT_EXPERTS = [
     ExpertSpec(
@@ -64,6 +64,9 @@ class ExpertRegistry:
     def all(self) -> list[ExpertSpec]:
         return list(self._experts.values())
 
+    def freeze(self) -> tuple[FrozenExpert, ...]:
+        return tuple(FrozenExpert.from_spec(expert) for expert in self.all())
+
     def reviewer(self) -> ExpertSpec:
         return self._experts["reviewer"]
 
@@ -82,3 +85,26 @@ class ExpertRegistry:
             if matches > score:
                 best, score = expert, matches
         return best
+
+
+class FrozenRegistry:
+    """Dispatch-local profiles; route returns the worker planned at submit."""
+
+    def __init__(self, profiles: tuple[FrozenExpert, ...], planned_expert_id: str) -> None:
+        self._profiles = {profile.id: profile for profile in profiles}
+        if (len(self._profiles) != len(profiles) or planned_expert_id == "reviewer"
+                or planned_expert_id not in self._profiles or "reviewer" not in self._profiles):
+            raise ValueError("missing frozen expert")
+        self._planned = planned_expert_id
+
+    def get(self, expert_id: str) -> ExpertSpec:
+        return self._profiles[expert_id].to_spec()
+
+    def route(self, prompt: str) -> ExpertSpec:
+        return self.get(self._planned)
+
+    def reviewer(self) -> ExpertSpec:
+        return self.get("reviewer")
+
+    def all(self) -> list[ExpertSpec]:
+        return [profile.to_spec() for profile in self._profiles.values()]

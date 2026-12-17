@@ -86,6 +86,20 @@ class MemoryTests(unittest.TestCase):
         self.assertEqual(caught.exception.existing, first)
         self.assertEqual(self.store.get(first.id), first)
 
+    def test_identity_normalization_uses_unicode_canonical_equivalence(self):
+        composed = self.store.remember(
+            "Café", "same fact", author="Équipe", source="run/1"
+        )
+        repeated = self.store.remember(
+            "Cafe\u0301", "same fact", author="E\u0301QUIPE", source="run/1"
+        )
+        self.assertEqual(repeated, composed)
+        with self.assertRaises(ValueError):
+            self.store.verify(
+                composed.id, verifier="E\u0301quipe",
+                evidence="same person", confidence=1,
+            )
+
     def test_conflict_at_promotion_preserves_both_records(self):
         first = self.store.promote(self.verify(self.stage()).id, Layer.SEMANTIC)
         self.clock.return_value = 110

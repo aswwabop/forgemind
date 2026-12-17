@@ -1,6 +1,7 @@
 import time
 from collections import deque
 from collections.abc import Callable
+from copy import deepcopy
 from threading import Lock
 
 from ..events import EventBus
@@ -92,6 +93,7 @@ class TaskEngine:
             raise InvalidTransition(
                 f"Task {task_id} cannot move from {task.status.value} to {to_status.value}"
             )
+        payload = deepcopy(payload) if payload else {}
         expected = task.version
         graph_id = task.graph_id
         original_status, created_at = task.status, task.created_at
@@ -115,17 +117,18 @@ class TaskEngine:
             task_id=task.id,
             type=f"task.{to_status.value}",
             actor=actor,
-            payload=payload or {},
+            payload=payload,
         )
         bus = self.event_bus
         with self._commit_lock:
+            # Freeze the listener set at the transition's publication point.
+            deliver = bus.prepare_delivery(event) if bus is not None else None
             if record is None:
                 self.repo.commit(task, event, expected)
             else:
                 self.repo.commit(task, event, expected, record=record)
             if bus is None:
                 return task
-            deliver = bus.prepare_delivery(event)
             # The first publisher drains this task's queue. A nested transition
             # must not overtake its parent for listeners later in the snapshot.
             if task_id in self._pending:

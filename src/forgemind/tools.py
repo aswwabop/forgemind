@@ -1,5 +1,6 @@
 """Host-configured tool authorization, accounting and sandbox dispatch."""
 
+import hashlib
 import json
 import math
 import re
@@ -12,6 +13,10 @@ from threading import Lock
 from typing import Protocol
 from uuid import uuid4
 
+MAX_ARGUMENT_BYTES = 256 * 1024
+MAX_ARGUMENT_DEPTH = 64
+MAX_OUTPUT_BYTES = 256 * 1024
+
 
 def _valid_id(value: object) -> bool:
     return type(value) is str and bool(
@@ -19,19 +24,47 @@ def _valid_id(value: object) -> bool:
     )
 
 
-def _snapshot(value: object) -> object:
-    """Copy plain JSON data without implicit key or tuple conversions."""
+def _snapshot(value: object, depth: int = 0) -> tuple[object, int]:
+    """Copy bounded JSON data and return its compact encoded size."""
+    if depth > MAX_ARGUMENT_DEPTH:
+        raise ValueError("arguments are nested too deeply")
     if type(value) is dict:
         result = {}
+        size = 2
         for key, item in value.items():
             if type(key) is not str:
                 raise ValueError("expected a string key")
-            result[key] = _snapshot(item)
-        return result
+            key_copy, key_size = _snapshot(key, depth + 1)
+            item_copy, item_size = _snapshot(item, depth + 1)
+            size += (1 if result else 0) + key_size + 1 + item_size
+            if size > MAX_ARGUMENT_BYTES:
+                raise ValueError("arguments are too large")
+            result[key_copy] = item_copy
+        return result, size
     if type(value) is list:
-        return [_snapshot(item) for item in value]
-    if value is None or type(value) in (bool, int, float, str):
-        return value
+        result = []
+        size = 2
+        for item in value:
+            item_copy, item_size = _snapshot(item, depth + 1)
+            size += (1 if result else 0) + item_size
+            if size > MAX_ARGUMENT_BYTES:
+                raise ValueError("arguments are too large")
+            result.append(item_copy)
+        return result, size
+    if type(value) is str:
+        if len(value) > MAX_ARGUMENT_BYTES:
+            raise ValueError("arguments are too large")
+        # Reject lone surrogates and count JSON's ASCII escaping expansion.
+        value.encode("utf-8")
+        size = len(json.dumps(value, ensure_ascii=True, separators=(",", ":")))
+        if size > MAX_ARGUMENT_BYTES:
+            raise ValueError("arguments are too large")
+        return value, size
+    if value is None or type(value) in (bool, int, float):
+        encoded = json.dumps(value, allow_nan=False, separators=(",", ":"))
+        if len(encoded) > MAX_ARGUMENT_BYTES:
+            raise ValueError("arguments are too large")
+        return value, len(encoded)
     raise ValueError("expected plain JSON data")
 
 
@@ -157,7 +190,16 @@ class ToolGateway:
         human_approval: Callable[[ToolCall], bool] | None = None,
         clock: Callable[[], float] = time.monotonic,
         audit_capacity: int = 4096,
+        ledger=None,
+        outbox=None,
+        wall_clock: Callable[[], float] = time.time,
     ) -> None:
+        # Opt-in durable accounting (Phase 11.5): when ``ledger`` (a
+        # coordination.ToolLedger) is supplied it replaces the
+        # in-memory budget/rate scope, so quota holds across
+        # processes. ``outbox`` optionally receives one durable
+        # tool-outcome event per dispatched call. Duck-typed to keep
+        # this module importable without the coordination store.
         _positive(audit_capacity)
         self._registry = ToolRegistry(registry.all())
         self._policy = policy
@@ -167,6 +209,9 @@ class ToolGateway:
         self._lock = Lock()
         self._audit: deque[AuditEntry] = deque(maxlen=audit_capacity)
         self._usage: dict[str, _Usage] = {}
+        self._ledger = ledger
+        self._outbox = outbox
+        self._wall_clock = wall_clock
 
     def audit_log(self) -> tuple[AuditEntry, ...]:
         with self._lock:
@@ -194,9 +239,11 @@ class ToolGateway:
         return None
 
     def invoke(
-        self, agent_id: str, tool: str, arguments: dict[str, object]
+        self, agent_id: str, tool: str, arguments: dict[str, object],
+        *, idempotency_key: str | None = None,
     ) -> ToolResult:
         call_id = uuid4().hex
+        ledger_key = None
 
         def record(outcome: str, reason: str, charged: int = 0) -> None:
             self._audit.append(
@@ -218,6 +265,8 @@ class ToolGateway:
 
         if not _valid_id(agent_id) or not _valid_id(tool):
             return finish("denied", "invalid_identity")
+        if idempotency_key is not None and not _valid_id(idempotency_key):
+            return finish("denied", "invalid_identity")
         try:
             spec = self._registry.get(tool)
         except KeyError:
@@ -229,8 +278,13 @@ class ToolGateway:
         if type(arguments) is not dict:
             return finish("denied", "invalid_arguments")
         try:
-            payload = json.dumps(_snapshot(arguments), allow_nan=False, sort_keys=True)
-        except (TypeError, ValueError, RuntimeError):
+            snapshot, _ = _snapshot(arguments)
+            payload = json.dumps(
+                snapshot, allow_nan=False, sort_keys=True, separators=(",", ":")
+            )
+            if len(payload) > MAX_ARGUMENT_BYTES:
+                raise ValueError("arguments are too large")
+        except (TypeError, ValueError, RuntimeError, UnicodeError):
             return finish("denied", "invalid_arguments")
         call = ToolCall(call_id, agent_id, spec, payload)
         if spec.requires_approval:
@@ -244,20 +298,78 @@ class ToolGateway:
                 return finish("denied", "approval_denied")
 
         # Never hold the lock during human interaction or sandbox execution.
-        with self._lock:
-            reason = self._reserve(spec)
-            if reason:
-                record("denied", reason)
-                return ToolResult(call_id, "denied", reason)
-            record(
-                "allowed",
-                "approved" if spec.requires_approval else "permitted",
-                spec.cost,
-            )
+        if self._ledger is not None:
+            ledger_key = idempotency_key or call_id
+            try:
+                reservation = self._ledger.reserve(
+                    ledger_key, spec.name, spec.cost, spec.budget,
+                    request={"agent": agent_id,
+                             "args_digest": hashlib.sha256(
+                                 payload.encode()).hexdigest()},
+                    window_seconds=spec.window_seconds,
+                    max_calls=spec.max_calls,
+                    now=self._wall_clock())
+            except Exception as exc:
+                code = getattr(exc, "code", "ledger_error")
+                reason = {"quota_exceeded": "budget_exceeded",
+                          "rate_limited": "rate_limited",
+                          "idempotency_conflict": "idempotency_conflict",
+                          "key_retired": "duplicate_call"}.get(code, "ledger_error")
+                return finish("denied", reason)
+            if reservation.state != "reserved" or not reservation.fresh:
+                # Replay of an already-dispatched (or uncertain) call:
+                # never execute twice under one key.
+                return finish("denied", "duplicate_call")
+            with self._lock:
+                record("allowed",
+                       "approved" if spec.requires_approval else "permitted",
+                       spec.cost)
+        else:
+            with self._lock:
+                reason = self._reserve(spec)
+                if reason:
+                    record("denied", reason)
+                    return ToolResult(call_id, "denied", reason)
+                record(
+                    "allowed",
+                    "approved" if spec.requires_approval else "permitted",
+                    spec.cost,
+                )
+        def settle_ledger(outcome: str) -> None:
+            if ledger_key is None:
+                return
+            try:
+                if outcome == "succeeded":
+                    self._ledger.settle(ledger_key)
+                else:
+                    # The tool may have acted; never silently refund.
+                    self._ledger.mark_unknown(ledger_key)
+            except Exception:
+                pass  # reservation still counts; host reconciles
+            if self._outbox is not None:
+                try:
+                    self._outbox.append(
+                        "tool-" + hashlib.sha256(ledger_key.encode()).hexdigest()[:32],
+                        "tool.outcome",
+                        {"tool": spec.name, "agent": agent_id,
+                         "outcome": outcome, "cost": spec.cost})
+                except Exception:
+                    pass  # audit event is best-effort, quota is not
+
         try:
             output = self._sandbox.execute(call)
         except Exception:
+            settle_ledger("failed")
             return finish("failed", "sandbox_error")
-        if type(output) is not str:
+        if type(output) is not str or len(output) > MAX_OUTPUT_BYTES:
+            settle_ledger("failed")
             return finish("failed", "invalid_output")
+        try:
+            if len(output.encode("utf-8")) > MAX_OUTPUT_BYTES:
+                settle_ledger("failed")
+                return finish("failed", "invalid_output")
+        except UnicodeError:
+            settle_ledger("failed")
+            return finish("failed", "invalid_output")
+        settle_ledger("succeeded")
         return finish("succeeded", "ok", output)

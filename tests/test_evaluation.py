@@ -7,9 +7,9 @@ from dataclasses import replace
 from itertools import count
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from forgemind import evaluation as ev
+from forgemind import bootstrap, evaluation as ev
 from forgemind.core.errors import GatewayError
 from forgemind.core.models import ModelRequest
 from forgemind.gateway import MockGateway
@@ -26,6 +26,108 @@ def change(report, index=0, **changes):
 
 
 class HarnessTests(unittest.TestCase):
+    def test_factory_failure_produces_outcome_and_runs_later_cases(self):
+        baseline = benchmark()
+        for index in (0, 2):
+            for error_type in (GatewayError, OSError, RuntimeError):
+                with self.subTest(index=index, error_type=error_type):
+                    created, generated = [], []
+
+                    class RecordingGateway(ev.ReplayGateway):
+                        def generate(self, request):
+                            generated.append(self.case.name)
+                            return super().generate(request)
+
+                    def factory(case):
+                        created.append(case.name)
+                        if case is ev.SUITE[index]:
+                            raise error_type("private initialization error")
+                        return RecordingGateway(case)
+
+                    report = benchmark(factory)
+                    row = report.outcomes[index]
+                    self.assertEqual(created, [case.name for case in ev.SUITE])
+                    self.assertEqual([o.name for o in report.outcomes], created)
+                    self.assertTrue(row.error)
+                    self.assertFalse(row.success)
+                    self.assertFalse(row.rejection_seen)
+                    self.assertEqual((row.calls, row.tokens, row.reviews), (0, 0, ()))
+                    self.assertEqual(row.status, "failed")
+                    for later in report.outcomes[index + 1:]:
+                        self.assertIn(later.name, generated)
+                        self.assertTrue(later.success)
+                    self.assertEqual(report.metrics["passed"], 5)
+                    self.assertEqual(ev.Report.from_json(report.to_json()), report)
+                    self.assertNotIn("private initialization error",
+                                     report.to_json() + report.markdown())
+                    self.assertIn(f"{row.name} lost success",
+                                  ev.compare(baseline, report).regressions)
+
+    def test_factory_failure_is_not_expected_review_rejection(self):
+        def factory(case):
+            if case.rejection:
+                raise RuntimeError("private initialization error")
+            return ev.ReplayGateway(case)
+
+        report = benchmark(factory)
+        row = report.outcomes[3]
+        self.assertEqual(row.name, "reject")
+        self.assertEqual(row.status, "failed")
+        self.assertTrue(row.error)
+        self.assertFalse(row.rejection_seen)
+        self.assertFalse(row.success)
+        self.assertEqual((row.calls, row.tokens, row.reviews), (0, 0, ()))
+        self.assertTrue(all(o.success for o in report.outcomes[4:]))
+        self.assertEqual(ev.Report.from_json(report.to_json()), report)
+
+    def test_factory_interrupts_propagate_without_constructing_controller(self):
+        for error_type in (KeyboardInterrupt, SystemExit):
+            with self.subTest(error_type=error_type):
+                factory = Mock(side_effect=error_type)
+                with patch.object(ev, "build_controller") as build:
+                    with self.assertRaises(error_type):
+                        benchmark(factory)
+                factory.assert_called_once_with(ev.SUITE[0])
+                build.assert_not_called()
+
+    def test_controller_initialization_failure_closes_repository_once(self):
+        original_repo = bootstrap.SqliteTaskRepository
+        original_controller = bootstrap.MuseController
+        for error_type in (RuntimeError, KeyboardInterrupt, SystemExit):
+            with self.subTest(error_type=error_type):
+                repos = []
+
+                def make_repo(*args, **kwargs):
+                    repo = original_repo(*args, **kwargs)
+                    repo.close = Mock(wraps=repo.close)
+                    repos.append(repo)
+                    return repo
+
+                def make_controller(*args, **kwargs):
+                    if len(repos) == 1:
+                        raise error_type("private initialization error")
+                    return original_controller(*args, **kwargs)
+
+                with (
+                    patch.object(bootstrap, "SqliteTaskRepository", make_repo),
+                    patch.object(bootstrap, "MuseController", make_controller),
+                ):
+                    if error_type is RuntimeError:
+                        report = benchmark()
+                        self.assertTrue(report.outcomes[0].error)
+                        self.assertEqual(report.outcomes[0].calls, 0)
+                        self.assertFalse(report.outcomes[0].success)
+                        self.assertEqual(report.metrics["passed"], 5)
+                        self.assertEqual(len(repos), len(ev.SUITE))
+                    else:
+                        with self.assertRaises(error_type):
+                            benchmark()
+                        self.assertEqual(len(repos), 1)
+                for repo in repos:
+                    repo.close.assert_called_once_with()
+                    with self.assertRaises(sqlite3.ProgrammingError):
+                        repo.verdicts("absent")
+
     def test_fixed_suite(self):
         report = benchmark()
         self.assertEqual(

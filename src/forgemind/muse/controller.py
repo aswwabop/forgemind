@@ -4,6 +4,7 @@ from dataclasses import replace
 from time import monotonic
 from typing import Generic, TypeVar
 
+from ..context import ContextBundle, ContextDenied, context_request
 from ..core.errors import ConcurrencyError, GatewayError, InvalidTransition
 from ..core.interfaces import (
     AgentRuntime,
@@ -26,6 +27,7 @@ from ..core.models import (
     validate_reply,
 )
 from ..memory import Memory, SqliteMemoryStore
+from ..memory_integration import MemoryWorkerHook, TaskSnapshotTrace
 from ..tasks.engine import _advance_snapshot
 
 Repository = TypeVar("Repository", bound=TaskRepository)
@@ -47,6 +49,7 @@ class MuseController(Generic[Repository]):
         time_budget: float = 600,
         *,
         memory: SqliteMemoryStore | None = None,
+        memory_hook: MemoryWorkerHook | None = None,
     ) -> None:
         for name, value, minimum in (
             ("max_attempts", max_attempts, 1),
@@ -62,7 +65,11 @@ class MuseController(Generic[Repository]):
             raise ValueError("time_budget must be finite and nonnegative")
         self.time_budget = time_budget
         self.repo = repository
+        if memory_hook is not None and not isinstance(memory_hook, MemoryWorkerHook):
+            raise ValueError("memory_hook must be a MemoryWorkerHook or None")
         self.memory = memory
+        self.memory_hook = memory_hook
+        self.memory_traces: list[TaskSnapshotTrace] = []
         self.engine = engine
         self.registry = registry
         self.runtime = runtime
@@ -154,12 +161,25 @@ class MuseController(Generic[Repository]):
         *,
         deadline_at: float | None = None,
         retry_time: Callable[[int], float] | None = None,
+        single_request: bool = False,
+        context: ContextBundle | None = None,
     ) -> Task:
-        """Advance a private snapshot until terminal or a scheduled retry."""
+        """Advance until terminal, retry, or one stage in single-request mode.
+
+        The built-in runtime sends one worker request. Custom execute()
+        implementations may send more than one request within that stage.
+        Local failures commit FAILED before yielding; interrupted RUNNING
+        commits a retry or failure without incrementing attempts again.
+        """
         if task.usage.total >= self.token_budget:
             return self._fail(task, "token budget exhausted")
         if task.status is TaskStatus.CREATED:
             expert = self.registry.route(task.prompt)
+            if context is not None:
+                try:
+                    self._worker_context_request(task, expert, context)
+                except ContextDenied:
+                    return self._fail(task, "context_denied")
             task = self._advance(
                 task,
                 TaskStatus.ASSIGNED,
@@ -174,14 +194,17 @@ class MuseController(Generic[Repository]):
         if task.status is TaskStatus.RUNNING:
             return self._retry(task, retry_time, interrupted=True)
         while not task.status.terminal:
+            context_args = {"context": context} if context is not None else {}
             if task.status is TaskStatus.ASSIGNED:
-                task = self._work(task, expert, deadline, retry_time)
-                if task.retry_at is not None:
+                task = self._work(task, expert, deadline, retry_time, **context_args)
+                if single_request or task.retry_at is not None:
                     return task
             elif task.status in (TaskStatus.SUBMITTED, TaskStatus.REVIEWING):
-                task = self._review_draft(task, deadline)
+                task = self._review_draft(task, deadline, **context_args)
+                if single_request:
+                    return task
             elif task.status is TaskStatus.SUMMARIZING:
-                return self._summarize(task, expert, deadline)
+                return self._summarize(task, expert, deadline, **context_args)
             else:
                 raise InvalidTransition(f"Cannot resume {task.status}")
         return task
@@ -220,6 +243,8 @@ class MuseController(Generic[Repository]):
         expert: ExpertSpec,
         deadline: float,
         retry_time: Callable[[int], float] | None,
+        *,
+        context: ContextBundle | None = None,
     ) -> Task:
         """Attempt one draft. Only gateway failures qualify for a retry."""
         if monotonic() >= deadline:
@@ -229,6 +254,11 @@ class MuseController(Generic[Repository]):
             or task.revisions > self.max_revisions
         ):
             return self._fail(task, "draft budget exhausted")
+        if context is not None:
+            try:
+                self._worker_context_request(task, expert, context)
+            except ContextDenied:
+                return self._fail(task, "context_denied")
         task = self._advance(
             task, TaskStatus.RUNNING, attempts=task.attempts + 1, retry_at=None
         )
@@ -238,9 +268,30 @@ class MuseController(Generic[Repository]):
         try:
             # A runtime may retain its input. Keep the versioned snapshot private.
             worker_task = replace(task, usage=replace(task.usage))
+            if self.memory_hook is not None and self.memory_hook.enabled:
+                # Opt-in 8.8 worker-stage hook: injection reaches only the
+                # detached worker snapshot; the trace stores no body text.
+                # A hook failure fails closed without leaking diagnostics.
+                try:
+                    injection = self.memory_hook.prepare(worker_task)
+                except Exception:
+                    return self._fail(task, "memory_hook_denied")
+                if injection is not None:
+                    self.memory_traces.append(injection.trace)
+                    if injection.text:
+                        worker_task = replace(
+                            worker_task,
+                            prompt=worker_task.prompt + "\n\n" + injection.text,
+                        )
+            if context is not None:
+                # Preserve execute(expert, task) for custom runtimes. Only the
+                # detached worker snapshot carries this private attachment.
+                worker_task.parent_context = context
             result = self.runtime.execute(
                 replace(expert, capabilities=expert.capabilities.copy()), worker_task
             )
+        except ContextDenied:
+            return self._fail(task, "context_denied")
         except GatewayError:
             return self._retry(task, retry_time)
         if not self._valid_result(task, result):
@@ -274,7 +325,14 @@ class MuseController(Generic[Repository]):
             return False
         return True
 
-    def _review_draft(self, task: Task, deadline: float) -> Task:
+    @staticmethod
+    def _worker_context_request(task: Task, expert: ExpertSpec, context: ContextBundle) -> ModelRequest:
+        return context_request(task, context, model=expert.model,
+            system=expert.system_prompt or f"You are the {expert.role} expert.", feedback=True)
+
+    def _review_draft(
+        self, task: Task, deadline: float, *, context: ContextBundle | None = None,
+    ) -> Task:
         """Persist the verdict and its usage on every decision path."""
         if task.status is TaskStatus.SUBMITTED:
             task = self._advance(task, TaskStatus.REVIEWING)
@@ -282,7 +340,9 @@ class MuseController(Generic[Repository]):
         if monotonic() >= deadline:
             return self._fail(task, "time budget exhausted")
         try:
-            review = self._review(task)
+            review = self._review(task, **({"context": context} if context is not None else {}))
+        except ContextDenied:
+            return self._fail(task, "context_denied")
         except GatewayError:
             return self._fail(task, "review gateway error")
         usage = task.usage + review.usage
@@ -310,20 +370,27 @@ class MuseController(Generic[Repository]):
             revisions=task.revisions + 1,
         )
 
-    def _summarize(self, task: Task, expert: ExpertSpec, deadline: float) -> Task:
+    def _summarize(
+        self, task: Task, expert: ExpertSpec, deadline: float, *, context: ContextBundle | None = None,
+    ) -> Task:
         """Charge late replies and accept an exact token fit only at completion."""
         self._check_current(task)
         if monotonic() >= deadline:
             return self._fail(task, "time budget exhausted")
         try:
-            response = self.gateway.generate(
-                ModelRequest(
+            if context is None:
+                request = ModelRequest(
                     model=expert.model,
                     system="You summarize completed work for the user.",
                     prompt=f"Task: {task.prompt}\nResult: {task.result}",
                 )
-            )
+            else:
+                request = context_request(task, context, model=expert.model,
+                    system="You summarize completed work for the user.", output_label="Result")
+            response = self.gateway.generate(request)
             validate_reply(response.text, response.usage)
+        except ContextDenied:
+            return self._fail(task, "context_denied")
         except GatewayError:
             return self._fail(task, "summary gateway error")
         usage = task.usage + response.usage
@@ -335,17 +402,20 @@ class MuseController(Generic[Repository]):
             task, TaskStatus.COMPLETED, summary=response.text, usage=usage
         )
 
-    def _review(self, task: Task) -> ReviewDecision:
+    def _review(self, task: Task, *, context: ContextBundle | None = None) -> ReviewDecision:
         reviewer = self.registry.reviewer()
         if reviewer.id == task.expert_id:
             raise GatewayError("worker cannot review its own draft")
-        response = self.gateway.generate(
-            ModelRequest(
+        if context is None:
+            request = ModelRequest(
                 model=reviewer.model,
                 system=reviewer.system_prompt,
                 prompt=f"Task: {task.prompt}\nExpert output: {task.result}",
             )
-        )
+        else:
+            request = context_request(task, context, model=reviewer.model,
+                system=reviewer.system_prompt, output_label="Expert output")
+        response = self.gateway.generate(request)
         validate_reply(response.text, response.usage)
         label = response.text.partition(":")[0].strip().lower()
         try:
