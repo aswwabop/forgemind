@@ -99,3 +99,7 @@ with equivalent author and verifier names remain readable by ID with
 `.verified == False`. They cannot be promoted or returned in long-term search.
 A recorded assessment remains write-once. Use a new key to replace a disputed
 long-term record after independent review.
+
+SQLite rejects identical author and verifier values and incomplete assessments
+on new writes. Legacy spellings can differ in SQLite while naming the same
+person; the NFC independence check prevents their promotion and long-term reuse.

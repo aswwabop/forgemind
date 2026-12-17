@@ -49,7 +49,9 @@ assert gateway.audit_log()[-1].call_id == result.call_id
    pairs. Missing grants and explicit denials both block access. A denial wins
    if both rules match. There are no wildcards.
 3. Provide a plain dictionary containing JSON data with string keys and finite
-   numbers. The gateway freezes the request as JSON before asking for approval.
+   numbers. The gateway freezes the request as bounded JSON before asking for
+   approval. Arguments and returned output are each limited to 256 KiB, with a
+   maximum nesting depth of 64.
 4. Tools require approval by default. **Keep approval enabled for all secret
    access, deletion and publishing operations.** The host must classify tools
    by their actual effects, including any privileged modes. Reserve opt-out for

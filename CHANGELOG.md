@@ -1,6 +1,16 @@
 # Changelog
 
-## [0.2.0](docs/releases/v0.2.0.md) · Phase 6 (unreleased)
+## [0.3.0](docs/releases/v0.3.0.md) · Phases 7–110
+
+Batch release on top of v0.2.0: DAG/FIFO scheduling, memory
+search and retention, plugins with sandbox/egress policy and a
+bubblewrap L2 runner, cross-process leases, persistent outbox,
+tool ledger quotas, backup/restore, and the Phases 13–110 family
+of read-only, counts-only coordination reports (combined-length
+and max-length breadth views). Full suite: 2568 tests OK. See
+[the v0.3.0 release notes](docs/releases/v0.3.0.md).
+
+## [0.2.0](docs/releases/v0.2.0.md) · Phase 6
 
 Changes in the working tree relative to `68e72e0`.
 

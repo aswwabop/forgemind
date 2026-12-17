@@ -94,6 +94,9 @@ It expects a JSON object with an omitted or `completed` status, concatenates
 `output_text` parts from `output[].content[]` without separators and requires
 `usage.input_tokens` and `usage.output_tokens`. See [response validation](interfaces.md).
 There is no streaming or retry loop inside the adapter.
+Remote endpoints must use HTTPS. Plain HTTP is accepted only for `localhost`
+or a loopback IP address for local development. Redirects are rejected so the
+bearer key is never forwarded to a different endpoint.
 
 To check the missing-key path without contacting a provider, run this block.
 It checks for exit code 1. Expect `failed`, zero tokens and a null summary.
