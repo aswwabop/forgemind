@@ -126,19 +126,62 @@ class MemoryReviewTests(unittest.TestCase):
         draft = self.verify(self.stage("one", "Jose\u0301"))
         fact = self.store.promote(draft.id, Layer.SEMANTIC)
         with self.repo._conn:
-            self.repo._conn.execute("UPDATE memories SET verifier='josé'")
+            # Older writers kept decomposed identities. These names differ in
+            # SQLite but identify the same person under the current NFC check.
+            self.repo._conn.execute(
+                "UPDATE memories SET author=?, verifier=?", ("jose\u0301", "josé")
+            )
         for item in (draft, fact):
-            self.assertFalse(self.store.get(item.id).verified)
+            legacy = self.store.get(item.id)
+            self.assertNotEqual(legacy.author, legacy.verifier)
+            self.assertFalse(legacy.verified)
         self.assertEqual(self.store.search("word"), [])
         self.assertEqual(self.store.search("word", layer=Layer.SEMANTIC), [])
         with self.assertRaises(ValueError):
             self.verify(draft)
         with self.assertRaises(ValueError):
             self.store.promote(draft.id, Layer.EPISODIC)
+        self.assertEqual(self.store.get(draft.id).verifier, "josé")
         self.clock.return_value += 3600
         replacement = self.verify(self.stage("one"))
         with self.assertRaises(MemoryConflict):
             self.store.promote(replacement.id, Layer.SEMANTIC)
+
+    def test_sql_guard_against_self_verification(self):
+        draft = self.verify(self.stage("one", "Jose\u0301"))
+        records = [draft] + [
+            self.store.promote(draft.id, layer)
+            for layer in Layer if layer is not Layer.WORKING
+        ]
+        for item in records:
+            for field, identity in (("verifier", item.author), ("author", item.verifier)):
+                with self.subTest(layer=item.layer, field=field):
+                    with self.assertRaises(sqlite3.IntegrityError), self.repo._conn:
+                        self.repo._conn.execute(
+                            f"UPDATE memories SET {field}=? WHERE id=?", (identity, item.id)
+                        )
+                    self.assertEqual(self.store.get(item.id), item)
+
+    def test_sql_guard_against_incomplete_verification(self):
+        draft = self.stage("one")
+        assessments = (
+            (None, "suite", 100, 1),
+            ("tester", None, 100, 1),
+            ("tester", "suite", None, 1),
+            ("tester", "suite", 100, 0),
+            ("tester", "suite", 100, 1.1),
+            ("tester", " ", 100, 1),
+            (" ", "suite", 100, 1),
+        )
+        for assessment in assessments:
+            with self.subTest(assessment=assessment):
+                with self.assertRaises(sqlite3.IntegrityError), self.repo._conn:
+                    self.repo._conn.execute(
+                        "UPDATE memories SET verifier=?, evidence=?, verified_at=?, "
+                        "confidence=? WHERE id=?", (*assessment, draft.id)
+                    )
+                self.assertEqual(self.store.get(draft.id), draft)
+        self.assertTrue(self.verify(draft).verified)
 
     def test_ordinary_replay_keeps_original_attribution(self):
         draft = self.stage("one")

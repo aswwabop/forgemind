@@ -6,12 +6,15 @@ from graphlib import CycleError
 from unittest.mock import patch
 
 from forgemind.bootstrap import build_controller
+from forgemind.client import Client
 from forgemind.core.errors import InvalidTransition
 from forgemind.core.models import ExpertSpec, Task, TaskStatus as S
 from forgemind.events import EventBus
 from forgemind.gateway import MockGateway
 from forgemind.runtime import ExpertRegistry
+from forgemind.readmodel import ReadService
 from forgemind.scheduler import Scheduler, TaskGraph
+from forgemind.service import _query
 
 
 class GraphTests(unittest.TestCase):
@@ -20,6 +23,37 @@ class GraphTests(unittest.TestCase):
         self.muse = build_controller(event_bus=self.bus)
         self.addCleanup(self.muse.repo.close)
         self.scheduler = Scheduler(self.muse, max_workers=2)
+
+    def test_nul_graph_id_rejected_before_any_persistence(self):
+        repo = self.muse.repo
+        for graph_id in ("graph\x00A", "graph\ud800", "graph\udfff"):
+            with (
+                self.subTest(graph_id=repr(graph_id)),
+                patch.object(repo, "create_graph", wraps=repo.create_graph) as create,
+                patch.object(self.muse, "new_task", wraps=self.muse.new_task) as new,
+            ):
+                with self.assertRaises(ValueError):
+                    self.scheduler.submit(graph_id, {"a": "code"})
+                create.assert_not_called()
+                new.assert_not_called()
+                for table in ("graphs", "tasks", "graph_nodes", "task_events"):
+                    self.assertEqual(repo._conn.execute(
+                        f"SELECT count(*) FROM {table}").fetchone()[0], 0)
+
+    def test_unicode_graph_and_node_names_round_trip_through_client(self):
+        graph_id = "图/Ωμέγα 雪?+#%"
+        tasks = self.scheduler.submit(graph_id, {"起点🌱": "code", "终点": "test"},
+                                      {"终点": ["起点🌱"]})
+        reads = ReadService(self.muse.repo)
+
+        def transport(target, *, timeout):
+            return 200, _query(reads, target)
+
+        snapshot = Client(transport).get_graph(graph_id)
+        self.assertEqual(snapshot, reads.get_graph(graph_id))
+        self.assertEqual(snapshot.graph_id, graph_id)
+        self.assertEqual({node.name for node in snapshot.nodes}, set(tasks))
+        self.assertEqual(self.muse.repo.load_graph(graph_id)[0], tasks)
 
     def test_invalid_plans_create_nothing(self):
         for deps in (
@@ -33,7 +67,8 @@ class GraphTests(unittest.TestCase):
         ):
             with self.subTest(deps=deps), self.assertRaises(ValueError):
                 self.scheduler.submit("g", {"a": "a", "b": "b"}, deps)
-        for prompts in ({}, {" ": "x"}, {"x": "x", "y": "  "}):
+        for prompts in ({}, {" ": "x"}, {"x": "x", "y": "  "},
+                        {"a\x00b": "x"}, {"a\ud800": "x"}, {"a\udfff": "x"}):
             with self.assertRaises(ValueError):
                 self.scheduler.submit("g", prompts)
         with self.assertRaises(KeyError):
@@ -41,6 +76,9 @@ class GraphTests(unittest.TestCase):
         self.assertEqual(
             self.muse.repo._conn.execute("SELECT count(*) FROM tasks").fetchone()[0], 0
         )
+        for parents in (["a\x00b"], ["a\ud800"], ["a\udfff"]):
+            with self.subTest(parents=repr(parents)), self.assertRaises(ValueError):
+                TaskGraph({"a": parents})
 
     def test_long_chain_and_cycle(self):
         deps = {str(i): [str(i - 1)] if i else [] for i in range(3000)}

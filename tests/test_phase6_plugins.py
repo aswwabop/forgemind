@@ -432,6 +432,28 @@ class DeliveryTests(unittest.TestCase):
 
 
 class IntegrationTests(unittest.TestCase):
+    def test_plugin_failure_code_matches_journal_after_source_mutation(self):
+        bus = EventBus()
+        controller = build_controller(event_bus=bus)
+        self.addCleanup(controller.repo.close)
+        task = controller.submit("code")
+        payload = {"reason": "review rejected"}
+        seen = []
+
+        def change_source(event):
+            payload["reason"] = "token budget exhausted"
+
+        bus.subscribe("task.failed", change_source)
+        descriptor = replace(DONE, event_types=("task.failed",))
+        with PluginHost(bus, [(descriptor, lambda: Observer(seen.append))]) as host:
+            controller.engine.transition(task.id, TaskStatus.FAILED, payload=payload)
+        journal = ReadService(controller.repo).get_events(task.id).events
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(tuple(seen), journal)
+        self.assertEqual(seen[0].reason_code, "review_rejected")
+        self.assertEqual(payload["reason"], "token budget exhausted")
+        self.assertEqual(host.stats(), {"done": PluginStats(1, 0, 0)})
+
     def test_task_text_and_model_replies_cannot_select_plugins(self):
         bus = EventBus()
         factory = Mock(return_value=Observer(Mock()))

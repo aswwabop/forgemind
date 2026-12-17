@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 from forgemind.client import Client, InputError, ProtocolError, StaleCursorError
 from forgemind.core.models import Task, TaskEvent
 from forgemind.readmodel import ReadService
-from forgemind.service import MAX_HTTP_CURSOR_BYTES, MAX_REQUEST_BYTES, _Handler
+from forgemind.service import ASSETS, MAX_HTTP_CURSOR_BYTES, MAX_REQUEST_BYTES, _Handler
 from forgemind.storage import SqliteTaskRepository
 
 
@@ -74,7 +74,10 @@ class HttpContracts(unittest.TestCase):
             _authorization="Bearer synthetic-operator", _cursor_key=bytes(range(32)),
         )
 
-    def get(self, target, *, authorized=True, origin=None, stream=None):
+    def get(
+        self, target, *, authorized=True, origin=None, stream=None,
+        content_type="application/json",
+    ):
         self.assertNotIn("synthetic-operator", target)
         lines = ["GET " + target + " HTTP/1.1", "Host: " + self.server.authority]
         if authorized:
@@ -95,7 +98,7 @@ class HttpContracts(unittest.TestCase):
         peer.makefile.return_value = wire
         with HTTPResponse(peer) as reply:
             reply.begin()
-            self.assertEqual(reply.getheader("Content-Type"), "application/json")
+            self.assertEqual(reply.getheader("Content-Type"), content_type)
             self.assertEqual(reply.getheader("Cache-Control"), "no-store")
             self.assertEqual(reply.getheader("X-Content-Type-Options"), "nosniff")
             self.assertEqual(reply.getheader("Referrer-Policy"), "no-referrer")
@@ -103,6 +106,26 @@ class HttpContracts(unittest.TestCase):
             self.assertIn("frame-ancestors 'none'", reply.getheader("Content-Security-Policy"))
             self.assertIsNone(reply.getheader("Access-Control-Allow-Origin"))
             return reply.status, reply.read()
+
+    def test_fixed_console_assets_are_served_without_operator_data_access(self):
+        expected = {
+            "/": "text/html; charset=utf-8",
+            "/console.css": "text/css; charset=utf-8",
+            "/console.js": "text/javascript; charset=utf-8",
+        }
+        self.assertEqual(set(ASSETS), set(expected))
+        for path, mime in expected.items():
+            with self.subTest(path=path):
+                status, body = self.get(
+                    path, authorized=False, content_type=mime
+                )
+                self.assertEqual(status, 200)
+                self.assertTrue(body)
+        page = ASSETS["/"][0]
+        script = ASSETS["/console.js"][0]
+        self.assertIn(b"/console.js", page)
+        self.assertIn(b"textContent", script)
+        self.assertNotIn(b"innerHTML", script)
 
     def test_authentication_precedes_all_data_reads(self):
         reads = self.server.reads = Mock(spec=ReadService)
