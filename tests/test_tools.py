@@ -5,7 +5,10 @@ from dataclasses import FrozenInstanceError
 from threading import Barrier
 from unittest.mock import Mock
 
-from forgemind.tools import ToolGateway, ToolPolicy, ToolRegistry, ToolSpec
+from forgemind.tools import (
+    MAX_ARGUMENT_BYTES, MAX_ARGUMENT_DEPTH, MAX_OUTPUT_BYTES, ToolGateway,
+    ToolPolicy, ToolRegistry, ToolSpec,
+)
 
 
 class ConfigurationTests(unittest.TestCase):
@@ -149,6 +152,31 @@ class GatewayTests(unittest.TestCase):
             )
         approve.assert_not_called()
         self.sandbox.execute.assert_not_called()
+
+    def test_argument_size_and_depth_are_bounded_before_approval(self):
+        approve = Mock(return_value=True)
+        gateway = self.gateway(human_approval=approve)
+        deep = {}
+        for _ in range(MAX_ARGUMENT_DEPTH + 2):
+            deep = {"nested": deep}
+        invalid = [
+            {"text": "x" * MAX_ARGUMENT_BYTES},
+            {"text": "雪" * (MAX_ARGUMENT_BYTES // 6 + 1)},
+            deep,
+        ]
+        for arguments in invalid:
+            result = gateway.invoke("dev", "publish", arguments)
+            self.assertEqual((result.outcome, result.reason), ("denied", "invalid_arguments"))
+        approve.assert_not_called()
+        self.sandbox.execute.assert_not_called()
+
+    def test_tool_output_is_bounded_and_malformed_unicode_is_rejected(self):
+        gateway = self.gateway(ToolSpec("lookup", requires_approval=False))
+        for output in ("x" * (MAX_OUTPUT_BYTES + 1), "\ud800"):
+            self.sandbox.execute.return_value = output
+            result = gateway.invoke("dev", "lookup", {})
+            self.assertEqual((result.outcome, result.reason, result.output),
+                             ("failed", "invalid_output", None))
 
     def test_audit_order_charges_and_privacy(self):
         gateway = self.gateway(audit_capacity=2)

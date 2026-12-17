@@ -147,7 +147,8 @@ class ControllerTests(unittest.TestCase):
 
 class GatewayTests(unittest.TestCase):
     def generate(self, raw: bytes) -> ModelResponse:
-        with patch("urllib.request.urlopen", return_value=io.BytesIO(raw)):
+        with patch("urllib.request.build_opener") as build:
+            build.return_value.open.return_value = io.BytesIO(raw)
             return OpenAICompatGateway(api_key="fixture").generate(
                 ModelRequest("m", "s", "p")
             )
@@ -174,7 +175,8 @@ class GatewayTests(unittest.TestCase):
                 self.generate(b" " * 9)
 
     def test_transport_failure(self) -> None:
-        with patch("urllib.request.urlopen", side_effect=OSError("offline")):
+        with patch("urllib.request.build_opener") as build:
+            build.return_value.open.side_effect = OSError("offline")
             with self.assertRaisesRegex(
                 GatewayError, "^model request or response failed$"
             ):
