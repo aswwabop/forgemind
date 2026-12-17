@@ -54,25 +54,34 @@ class EventBus:
         return unsubscribe
 
     def publish(self, event: TaskEvent) -> None:
+        # A subscription added while persistence is in progress applies to the
+        # next publish, even when this event is not delivered until later.
+        deliver, frozen = self._prepare_delivery(event)
         if self._persist is not None:
-            self._persist(deepcopy(event))
-        self.notify_committed(event)
+            self._persist(deepcopy(frozen))
+        deliver()
 
     def notify_committed(self, event: TaskEvent) -> None:
         """Deliver an already journaled event outside the transaction."""
         self.prepare_delivery(event)()
 
     def prepare_delivery(self, event: TaskEvent) -> Callable[[], None]:
-        """Snapshot subscriptions before a committed notification is queued."""
+        """Freeze the event and subscriptions before a notification is queued."""
+        return self._prepare_delivery(event)[0]
+
+    def _prepare_delivery(
+        self, event: TaskEvent
+    ) -> tuple[Callable[[], None], TaskEvent]:
         with self._lock:
             listeners = tuple(self._listeners.values())
+        frozen = deepcopy(event)
 
         def deliver() -> None:
             for topic, listener in listeners:
-                if topic in ("*", event.type):
+                if topic in ("*", frozen.type):
                     try:
-                        listener(deepcopy(event))
+                        listener(deepcopy(frozen))
                     except Exception:
-                        _log.warning("Event listener failed for event %s", event.id)
+                        _log.warning("Event listener failed for event %s", frozen.id)
 
-        return deliver
+        return deliver, frozen

@@ -284,13 +284,29 @@ class _Meter:
 def _run(
     case: Case, factory: Callable[[Case], ModelGateway], clock: Callable[[], int]
 ) -> Outcome:
-    meter = _Meter(factory(case))
-    controller = build_controller(gateway=meter)
+    start = clock()
+    try:
+        meter = _Meter(factory(case))
+        controller = build_controller(gateway=meter)
+    except Exception:
+        return Outcome(
+            name=case.name,
+            status=TaskStatus.FAILED.value,
+            route_ok=False,
+            result_ok=False,
+            summary_ok=False,
+            rejection_seen=False,
+            calls=0,
+            input_tokens=0,
+            output_tokens=0,
+            latency_ns=max(0, clock() - start),
+            reviews=(),
+            error=True,
+        )
     repo = controller.repo
     try:
         task_id = controller.submit(case.prompt).id
         error = False
-        start = clock()
         try:
             controller.run(task_id)
         except Exception:  # noqa: BLE001
