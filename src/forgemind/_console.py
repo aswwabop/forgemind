@@ -74,6 +74,19 @@ dt {color:#49616d;font-size:.875rem}
 dd {margin:0;font-weight:600}
 summary {cursor:pointer;color:#006650;font-weight:600;padding:.5rem 0}
 ul {padding-left:1.3rem}
+.graph-wrap {overflow:auto;padding:5px;border:1px solid #dae3e7;border-radius:10px;background:#fbfcfc}
+.graph-wrap svg {display:block}
+.graph-wrap .edge {fill:none;stroke:#7d97a1;stroke-width:1.6}
+.graph-wrap .node rect {stroke-width:1.6}
+.graph-wrap .node text {fill:#172d36;font:600 13px system-ui,sans-serif}
+.graph-wrap .node .node-status {font-weight:400;font-size:12px;fill:#435f68}
+.graph-wrap .status-completed rect {fill:#d9f7eb;stroke:#0a7a5c}
+.graph-wrap .status-failed rect {fill:#ffe6e4;stroke:#b4233a}
+.graph-wrap .status-cancelled rect {fill:#eae8f5;stroke:#6b5ca5}
+.graph-wrap .status-active rect {fill:#dfedff;stroke:#2f6fb2}
+.graph-wrap .status-wait rect {fill:#fff1c6;stroke:#a86e00}
+.graph-wrap .status-unknown rect {fill:#eef1f2;stroke:#7d97a1}
+.graph-note {color:#754500;font-size:.9rem}
 @media(max-width:600px){form>* {width:100%}header span {display:none}.tools {gap:.5rem}}
 """
 
@@ -154,6 +167,136 @@ _JS = r"""
     return data;
   }
 
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+
+  function svgElement(tag, attrs, text) {
+    const node = document.createElementNS(SVG_NS, tag);
+    Object.entries(attrs || {}).forEach(([name, value]) => node.setAttribute(name, String(value)));
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
+  function statusClass(status) {
+    if (status === 'completed') return 'status-completed';
+    if (status === 'failed') return 'status-failed';
+    if (status === 'cancelled') return 'status-cancelled';
+    if (['assigned', 'running', 'submitted', 'reviewing', 'summarizing'].includes(status)) return 'status-active';
+    if (status === 'created') return 'status-wait';
+    return 'status-unknown';
+  }
+
+  // Layered dependency graph: x = longest prerequisite chain (Kahn), so a
+  // diamond's join node sits after its longest parent chain. Parents that
+  // are missing are noted, not treated as roots; nodes Kahn cannot layer
+  // (cycles and their downstream) go in a final anomaly layer. Operator
+  // names/statuses enter only via textContent.
+  function graphSvg(nodes) {
+    const byName = new Map(nodes.map((node) => [node.name, node]));
+    const children = new Map(nodes.map((node) => [node.name, []]));
+    const indegree = new Map();
+    const depth = new Map();
+    let missing = 0;
+    nodes.forEach((node) => {
+      let degree = 0;
+      (node.parents || []).forEach((parent) => {
+        if (byName.has(parent)) { children.get(parent).push(node.name); degree += 1; }
+        else missing += 1;
+      });
+      indegree.set(node.name, degree);
+      depth.set(node.name, 0);
+    });
+    const byLabel = (a, b) => String(a).localeCompare(String(b));
+    let queue = nodes.filter((node) => indegree.get(node.name) === 0)
+      .map((node) => node.name).sort(byLabel);
+    const layered = new Set();
+    while (queue.length) {
+      const next = [];
+      queue.forEach((name) => {
+        layered.add(name);
+        children.get(name).forEach((child) => {
+          depth.set(child, Math.max(depth.get(child), depth.get(name) + 1));
+          indegree.set(child, indegree.get(child) - 1);
+          if (indegree.get(child) === 0) next.push(child);
+        });
+      });
+      queue = next.sort(byLabel);
+    }
+    const unlayered = nodes.filter((node) => !layered.has(node.name));
+    let maxDepth = nodes.reduce((max, node) => Math.max(max, depth.get(node.name)), 0);
+    if (unlayered.length) {
+      maxDepth += 1;
+      unlayered.forEach((node) => depth.set(node.name, maxDepth));
+    }
+    const layers = new Map();
+    nodes.forEach((node) => {
+      const layer = depth.get(node.name);
+      if (!layers.has(layer)) layers.set(layer, []);
+      layers.get(layer).push(node);
+    });
+    layers.forEach((layer) => layer.sort((a, b) => byLabel(a.name, b.name)));
+    const nodeW = 176, nodeH = 54, gapX = 76, gapY = 30, pad = 16;
+    const rows = Math.max(1, ...[...layers.values()].map((layer) => layer.length));
+    const width = pad * 2 + (maxDepth + 1) * nodeW + maxDepth * gapX;
+    const height = pad * 2 + rows * nodeH + (rows - 1) * gapY;
+    const position = new Map();
+    layers.forEach((layer, layerDepth) => {
+      layer.forEach((node, index) => {
+        position.set(node.name, {
+          x: pad + layerDepth * (nodeW + gapX),
+          y: pad + index * (nodeH + gapY)
+        });
+      });
+    });
+    const svg = svgElement('svg', {
+      viewBox: `0 0 ${width} ${height}`, width, height, role: 'img',
+      'aria-label': `Dependency graph with ${nodes.length} nodes`
+    });
+    svg.append(svgElement('title', null, `Dependency graph with ${nodes.length} nodes`));
+    const defs = svgElement('defs');
+    const marker = svgElement('marker', {
+      id: 'graph-arrow', viewBox: '0 0 10 10', refX: 9, refY: 5,
+      markerWidth: 7, markerHeight: 7, orient: 'auto-start-reverse'
+    });
+    marker.append(svgElement('path', { d: 'M0 0L10 5L0 10z', fill: '#7d97a1' }));
+    defs.append(marker);
+    svg.append(defs);
+    nodes.forEach((node) => {
+      (node.parents || []).forEach((parent) => {
+        if (!byName.has(parent)) return;
+        const from = position.get(parent);
+        const to = position.get(node.name);
+        const x1 = from.x + nodeW, y1 = from.y + nodeH / 2;
+        const x2 = to.x, y2 = to.y + nodeH / 2;
+        const bend = Math.max(24, Math.abs(x2 - x1) / 2);
+        svg.append(svgElement('path', {
+          class: 'edge', 'marker-end': 'url(#graph-arrow)',
+          d: `M${x1} ${y1} C${x1 + bend} ${y1}, ${x2 - bend} ${y2}, ${x2} ${y2}`
+        }));
+      });
+    });
+    nodes.forEach((node) => {
+      const { x, y } = position.get(node.name);
+      const group = svgElement('g', { class: `node ${statusClass(node.task.status)}` });
+      group.append(svgElement('title', null, `${node.name} — ${node.task.status}`));
+      group.append(svgElement('rect', { x, y, width: nodeW, height: nodeH, rx: 9 }));
+      const label = String(node.name);
+      group.append(svgElement('text', { x: x + 12, y: y + 22 },
+        label.length > 24 ? `${label.slice(0, 23)}…` : label));
+      group.append(svgElement('text', { x: x + 12, y: y + 42, class: 'node-status' },
+        node.task.status));
+      svg.append(group);
+    });
+    const wrapper = element('div', null, 'graph-wrap');
+    wrapper.append(svg);
+    const notes = [];
+    if (missing) notes.push(`${missing} prerequisite reference(s) point to missing nodes.`);
+    if (unlayered.length) {
+      notes.push(`${unlayered.length} node(s) could not be layered (cycle or downstream of one) and are shown in the final column.`);
+    }
+    notes.forEach((note) => wrapper.append(element('p', note, 'graph-note')));
+    return wrapper;
+  }
+
   function renderTask(task) {
     result.replaceChildren(element('h2', 'Task snapshot'));
     result.append(metadata([
@@ -213,6 +356,8 @@ _JS = r"""
         const graph = await get(`/v1/graph?${params}`, signal, tokenValue, gen);
         if (gen !== generation) return;
         result.append(element('h2', `Graph ${graph.graph_id}`));
+        result.append(element('h3', 'Dependency graph'));
+        result.append(graphSvg(graph.nodes));
         result.append(table(
           ['Node', 'Prerequisites', 'Task ID', 'Status', 'Expert', 'Version', 'Attempts', 'Retry at'],
           graph.nodes.map((node) => [node.name, node.parents.join(', ') || '—', node.task.id,

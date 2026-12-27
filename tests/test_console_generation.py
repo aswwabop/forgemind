@@ -25,7 +25,9 @@ class Element {
     this.hidden = false;
     this.disabled = false;
     this.listeners = new Map();
+    this.attributes = {};
   }
+  setAttribute(name, value) { this.attributes[name] = String(value); }
   set textContent(value) {
     this.replaceChildren();
     this.text = String(value);
@@ -61,7 +63,11 @@ const document = {
     assert.ok(nodes[selector.slice(1)], 'Unknown DOM selector ' + selector);
     return nodes[selector.slice(1)];
   },
-  createElement(tag) { return new Element(tag); }
+  createElement(tag) { return new Element(tag); },
+  createElementNS(namespace, tag) {
+    assert.equal(namespace, 'http://www.w3.org/2000/svg');
+    return new Element(tag);
+  }
 };
 
 function deferred() {
@@ -151,6 +157,17 @@ function page(ids, cursor, version = 1) {
 }
 function graph(id) {
   return {graph_id: id, nodes: [{name: '<b>node</b>', parents: ['<parent>'], task: task('graph-task')}]};
+}
+function diamondGraph(id) {
+  const node = (name, parents, status) => ({
+    name, parents, task: {...task('task-' + name), status}
+  });
+  return {graph_id: id, nodes: [
+    node('a', [], 'completed'), node('b', ['a'], 'running'),
+    node('c', ['a'], 'failed'), node('d', ['b', 'c'], 'created'),
+    node('e', ['f'], 'cancelled'), node('f', ['e'], 'created'),
+    node('g', ['a', 'd'], 'created'), node('h', ['e'], 'created')
+  ]};
 }
 function expectTask(request, id, token = 'token-A') {
   assert.equal(request.url, '/v1/tasks/' + encodeURIComponent(id));
@@ -543,9 +560,38 @@ const scenarios = {
     reply(request, graph(id)); await flush();
     assert.ok(nodes.result.textContent.includes('Graph ' + id));
     assert.ok(nodes.result.textContent.includes('<b>node</b>'));
+    const descendants = node => node.childNodes.flatMap(child => [child, ...descendants(child)]);
+    const tags = descendants(nodes.result).map(node => node.tagName);
+    assert.ok(tags.includes('svg') && tags.includes('rect') && tags.includes('marker'));
+    const groups = descendants(nodes.result).filter(node => node.tagName === 'g');
+    assert.equal(groups[0].attributes.class, 'node status-completed');
+    assert.ok(nodes.result.textContent.includes('missing nodes'));
     assert.equal(nodes.message.textContent, 'Loaded 1 nodes.');
     assert.equal(nodes['load-more'].hidden, true);
     assert.equal(requests.length, 1);
+  },
+  async graph_diamond() {
+    const request = submit('graph', 'diamond');
+    reply(request, diamondGraph('diamond')); await flush();
+    const descendants = node => node.childNodes.flatMap(child => [child, ...descendants(child)]);
+    const all = descendants(nodes.result);
+    const rects = all.filter(node => node.tagName === 'rect');
+    assert.equal(rects.length, 8);
+    const xs = rects.map(rect => Number(rect.attributes.x));
+    assert.ok(xs[0] < xs[1] && xs[1] === xs[2] && xs[2] < xs[3], 'diamond layers by longest chain');
+    assert.ok(xs[6] > xs[3], 'join node layers by longest, not shortest, parent chain');
+    assert.ok(xs[4] === xs[5] && xs[5] === xs[7] && xs[7] > xs[6], 'cycle and downstream in final anomaly column');
+    const edges = all.filter(node => node.tagName === 'path' && node.attributes.class === 'edge');
+    assert.equal(edges.length, 9);
+    const classes = all.filter(node => node.tagName === 'g')
+      .map(node => node.attributes.class);
+    assert.deepEqual(classes, [
+      'node status-completed', 'node status-active', 'node status-failed',
+      'node status-wait', 'node status-cancelled', 'node status-wait',
+      'node status-wait', 'node status-wait'
+    ]);
+    assert.ok(nodes.result.textContent.includes('could not be layered'));
+    assert.equal(nodes.message.textContent, 'Loaded 8 nodes.');
   },
   async active_errors() {
     const rejected = submit('task', 'rejected');
@@ -676,6 +722,9 @@ class ConsoleGenerationTests(unittest.TestCase):
 
     def test_graph_renders_operator_values_as_text(self):
         self.run_scenario("graph_success")
+
+    def test_graph_svg_layers_diamond_statuses_and_cycle(self):
+        self.run_scenario("graph_diamond")
 
     def test_active_errors_and_silent_abort_allow_pagination_retry(self):
         self.run_scenario("active_errors")
