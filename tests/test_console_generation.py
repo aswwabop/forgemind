@@ -563,6 +563,12 @@ const scenarios = {
     const descendants = node => node.childNodes.flatMap(child => [child, ...descendants(child)]);
     const tags = descendants(nodes.result).map(node => node.tagName);
     assert.ok(tags.includes('svg') && tags.includes('rect') && tags.includes('marker'));
+    // XSS: malicious graph/node names must stay text, never become elements.
+    for (const bad of ['img', 'b', 'script', 'iframe', 'a']) {
+      assert.ok(!tags.includes(bad), 'operator value created <' + bad + '> element');
+    }
+    const attrs = descendants(nodes.result).flatMap(node => Object.keys(node.attributes || {}));
+    assert.ok(!attrs.some(name => /^on/i.test(name)), 'operator value created event-handler attribute');
     const groups = descendants(nodes.result).filter(node => node.tagName === 'g');
     assert.equal(groups[0].attributes.class, 'node status-completed');
     assert.ok(nodes.result.textContent.includes('missing nodes'));
