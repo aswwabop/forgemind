@@ -1,0 +1,1 @@
+{"graph_id":"example-release-notes","nodes":[{"name":"collect-changes","parents":[],"prompt":"List user-visible changes since the last release."},{"name":"draft-notes","parents":["collect-changes"],"prompt":"Draft release notes from the change list."},{"name":"review-notes","parents":["draft-notes"],"prompt":"Review the draft for accuracy and tone."}]}

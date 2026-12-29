@@ -125,3 +125,23 @@ PYTHONPATH=src python3 -m forgemind.evaluation
 ```
 
 [快速入门](docs/quickstart.md)演示如何模拟修改请求、读取历史记录和排查失败原因。更多信息见[架构](docs/architecture.md)、[接口](docs/interfaces.md)、[贡献指南](CONTRIBUTING.md)、[变更记录](CHANGELOG.md)、[路线图](docs/roadmap.md)和 [Apache-2.0 许可证](LICENSE)。
+
+## Agent skill / 技能上架
+
+ForgeMind also ships as an agent skill bundle in `skill/forgemind/`
+(`SKILL.md`, `scripts/run_forgemind.py`, `references/`, `assets/`).
+An agent host that loads skills can route a text task through specialist
+agents with a separate reviewer, trace transitions in SQLite, and resume
+dependency graphs after a restart. Runtime dependencies are the Python
+3.10+ standard library only; offline scripted runs need no API key.
+This bundle is listed free as a first marketplace listing to gather
+real usage feedback; it does not claim correctness of model output —
+the reviewer gate checks workflow rules, not facts.
+
+ForgeMind 同时以 agent 技能包形式提供，位于 `skill/forgemind/`
+（`SKILL.md`、`scripts/run_forgemind.py`、`references/`、`assets/`）。
+支持技能的 agent 宿主可把文本任务路由给专家 agent、由独立审查者
+把关、在 SQLite 里追踪每次状态变化，重启后还能恢复任务图。
+运行时只依赖 Python 3.10+ 标准库，离线脚本运行无需 API 密钥。
+本技能包免费上架，作为第一次上架体验收集真实反馈；
+审查门检查的是流程规则，不保证模型输出内容正确。

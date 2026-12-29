@@ -15,4 +15,17 @@ class ConcurrencyError(ForgeMindError):
 
 
 class GatewayError(ForgeMindError):
-    """A model request failed or returned an unusable reply."""
+    """A model request failed or returned an unusable reply.
+
+    Optional ``category``/``status``/``retry_after`` let the scheduler apply
+    the bounded retry policy (forgemind.retry) end to end: transient
+    categories retry with backoff, permanent ones fail immediately.
+    """
+
+    def __init__(self, *args, category: str | None = None,
+                 status: int | None = None,
+                 retry_after: float | None = None) -> None:
+        super().__init__(*args)
+        self.category = category
+        self.status = status
+        self.retry_after = retry_after

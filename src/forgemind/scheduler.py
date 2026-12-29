@@ -25,6 +25,7 @@ from .core.models import (
     ExecutionPolicy, FrozenExpert, RunReport, SchedulingSnapshot, Task, TaskStatus, canonical_json,
 )
 from .muse import MuseController
+from .retry import RetryPolicy as FailureRetryPolicy
 from .runtime.registry import FrozenRegistry
 from .storage import SqliteTaskRepository
 
@@ -108,6 +109,7 @@ class Scheduler:
         *,
         max_workers: int = 4,
         retry: RetryPolicy = RetryPolicy(),
+        failure_policy: FailureRetryPolicy | None = None,
         clock: Callable[[], float] = time.time,
         sleep: Callable[[float], None] = time.sleep,
         execution: ExecutionPolicy | None = None,
@@ -130,6 +132,7 @@ class Scheduler:
         self.muse = muse
         self.max_workers = max_workers
         self.retry = retry
+        self.failure_policy = failure_policy
         self.clock = clock
         self.sleep = sleep
         self.execution = execution
@@ -254,7 +257,11 @@ class Scheduler:
                 task,
                 time.monotonic() + (end - now),
                 deadline_at=end,
-                retry_time=lambda k: self.clock() + self.retry.delay(k),
+                retry_time=lambda k: self.clock() + (
+                    self.failure_policy.delay_for(k)
+                    if self.failure_policy is not None
+                    else self.retry.delay(k)),
+                failure_policy=self.failure_policy,
                 **({"single_request": True} if single_request else {}),
                 **({"context": context} if context is not None else {}),
             )

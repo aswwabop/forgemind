@@ -85,6 +85,11 @@ ul {padding-left:1.3rem}
 .graph-wrap .status-cancelled rect {fill:#eae8f5;stroke:#6b5ca5}
 .graph-wrap .status-active rect {fill:#dfedff;stroke:#2f6fb2}
 .graph-wrap .status-wait rect {fill:#fff1c6;stroke:#a86e00}
+.graph-wrap .status-retrying rect {fill:#ffe3c2;stroke:#c25e00}
+.failure {border:1px solid #f0c9c4;background:#fff7f5;border-radius:10px;padding:1rem 1.2rem;margin:1rem 0}
+.failure h3 {color:#941726;margin-top:0}
+.retrying-note {border:1px solid #f0d9b5;background:#fffaf0;border-radius:10px;padding:1rem 1.2rem;margin:1rem 0}
+.retrying-note h3 {color:#754500;margin-top:0}
 .graph-wrap .status-unknown rect {fill:#eef1f2;stroke:#7d97a1}
 .graph-note {color:#754500;font-size:.9rem}
 @media(max-width:600px){form>* {width:100%}header span {display:none}.tools {gap:.5rem}}
@@ -185,6 +190,43 @@ _JS = r"""
     return 'status-unknown';
   }
 
+  // A task waiting for its next retry is shown orange, distinct from both
+  // plain waiting and terminal failure. All values enter as text only.
+  function isRetrying(task) {
+    return task.retry_at !== null && task.retry_at !== undefined
+      && !['completed', 'failed', 'cancelled'].includes(task.status);
+  }
+
+  function formatTime(unixSeconds) {
+    if (unixSeconds === null || unixSeconds === undefined) return '—';
+    const date = new Date(unixSeconds * 1000);
+    return Number.isNaN(date.getTime()) ? String(unixSeconds) : date.toLocaleString();
+  }
+
+  function failureSection(task) {
+    if (task.status === 'failed') {
+      const box = element('div', null, 'failure');
+      box.append(element('h3', 'Failure reason'));
+      box.append(metadata([
+        ['Attempts', task.attempts],
+        ['Last state', 'Failed (no automatic retry pending)'],
+        ['Hint', 'See the Reason column in task events below for the recorded cause.']
+      ]));
+      return box;
+    }
+    if (isRetrying(task)) {
+      const box = element('div', null, 'retrying-note');
+      box.append(element('h3', 'Waiting to retry'));
+      box.append(metadata([
+        ['Attempts so far', task.attempts],
+        ['Next retry at', formatTime(task.retry_at)],
+        ['Hint', 'Transient failure; the task retries automatically with backoff.']
+      ]));
+      return box;
+    }
+    return null;
+  }
+
   // Layered dependency graph: x = longest prerequisite chain (Kahn), so a
   // diamond's join node sits after its longest parent chain. Parents that
   // are missing are noted, not treated as roots; nodes Kahn cannot layer
@@ -276,14 +318,18 @@ _JS = r"""
     });
     nodes.forEach((node) => {
       const { x, y } = position.get(node.name);
-      const group = svgElement('g', { class: `node ${statusClass(node.task.status)}` });
-      group.append(svgElement('title', null, `${node.name} — ${node.task.status}`));
+      const retrying = isRetrying(node.task);
+      const group = svgElement('g', {
+        class: `node ${retrying ? 'status-retrying' : statusClass(node.task.status)}`
+      });
+      group.append(svgElement('title', null,
+        `${node.name} — ${retrying ? 'retrying' : node.task.status}`));
       group.append(svgElement('rect', { x, y, width: nodeW, height: nodeH, rx: 9 }));
       const label = String(node.name);
       group.append(svgElement('text', { x: x + 12, y: y + 22 },
         label.length > 24 ? `${label.slice(0, 23)}…` : label));
       group.append(svgElement('text', { x: x + 12, y: y + 42, class: 'node-status' },
-        node.task.status));
+        retrying ? `retrying · attempt ${node.task.attempts}` : node.task.status));
       svg.append(group);
     });
     const wrapper = element('div', null, 'graph-wrap');
@@ -303,8 +349,10 @@ _JS = r"""
       ['Task ID', task.id], ['Status', task.status], ['Version', task.version],
       ['Expert', task.expert_id], ['Attempts', task.attempts], ['Revisions', task.revisions],
       ['Input tokens', task.input_tokens], ['Output tokens', task.output_tokens],
-      ['Deadline', task.deadline_at], ['Retry at', task.retry_at]
+      ['Deadline', formatTime(task.deadline_at)], ['Retry at', formatTime(task.retry_at)]
     ]));
+    const failure = failureSection(task);
+    if (failure) result.append(failure);
     result.append(table(
       ['Event ID', 'Type', 'Time', 'Reason'], [], 'Task events'
     ));

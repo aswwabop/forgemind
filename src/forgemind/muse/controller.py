@@ -27,6 +27,8 @@ from ..core.models import (
     validate_reply,
 )
 from ..memory import Memory, SqliteMemoryStore
+from ..retry import RetryPolicy as FailureRetryPolicy
+from ..retry import classify_http_status, failure_reason
 from ..memory_integration import MemoryWorkerHook, TaskSnapshotTrace
 from ..tasks.engine import _advance_snapshot
 
@@ -132,11 +134,15 @@ class MuseController(Generic[Repository]):
         *,
         usage: Usage | None = None,
         record: TaskRecord | None = None,
+        failure: dict[str, object] | None = None,
     ) -> Task:
+        payload: dict[str, object] = {"reason": reason}
+        if failure is not None:
+            payload["failure"] = failure
         return self._advance(
             task,
             TaskStatus.FAILED,
-            payload={"reason": reason},
+            payload=payload,
             retry_at=None,
             record=record,
             usage=task.usage if usage is None else usage,
@@ -161,6 +167,7 @@ class MuseController(Generic[Repository]):
         *,
         deadline_at: float | None = None,
         retry_time: Callable[[int], float] | None = None,
+        failure_policy: FailureRetryPolicy | None = None,
         single_request: bool = False,
         context: ContextBundle | None = None,
     ) -> Task:
@@ -192,11 +199,11 @@ class MuseController(Generic[Repository]):
                 raise ValueError("missing persisted expert")
             expert = self.registry.get(task.expert_id)
         if task.status is TaskStatus.RUNNING:
-            return self._retry(task, retry_time, interrupted=True)
+            return self._retry(task, retry_time, interrupted=True, policy=failure_policy)
         while not task.status.terminal:
             context_args = {"context": context} if context is not None else {}
             if task.status is TaskStatus.ASSIGNED:
-                task = self._work(task, expert, deadline, retry_time, **context_args)
+                task = self._work(task, expert, deadline, retry_time, policy=failure_policy, **context_args)
                 if single_request or task.retry_at is not None:
                     return task
             elif task.status in (TaskStatus.SUBMITTED, TaskStatus.REVIEWING):
@@ -215,9 +222,23 @@ class MuseController(Generic[Repository]):
         retry_time: Callable[[int], float] | None,
         *,
         interrupted: bool = False,
+        policy: FailureRetryPolicy | None = None,
+        error: GatewayError | None = None,
     ) -> Task:
         # Each revision adds one planned call to the task-wide allowance.
         failures = task.attempts - task.revisions
+        category = None
+        if error is not None:
+            category = error.category or (
+                classify_http_status(error.status) if error.status else None)
+        if policy is not None and category is not None:
+            # Milestone 2: permanent failures fail now with a displayable
+            # reason; transient ones retry within the policy budget.
+            reason = failure_reason(category, str(error), attempt=failures,
+                                    policy=policy)
+            if not reason.retryable:
+                return self._fail(task, "expert gateway error",
+                                  failure=reason.as_dict())
         if failures >= self.max_attempts:
             return self._fail(
                 task, "worker interrupted" if interrupted else "expert gateway error"
@@ -225,6 +246,10 @@ class MuseController(Generic[Repository]):
         payload: dict[str, object] = {"retry": task.attempts}
         if interrupted:
             payload["interrupted"] = True
+        if category is not None:
+            payload["failure"] = failure_reason(
+                category, str(error), attempt=failures,
+                policy=policy or FailureRetryPolicy()).as_dict()
         when = retry_time(failures) if retry_time else None
         if when is not None:
             payload["retry_at"] = when
@@ -244,6 +269,7 @@ class MuseController(Generic[Repository]):
         deadline: float,
         retry_time: Callable[[int], float] | None,
         *,
+        policy: FailureRetryPolicy | None = None,
         context: ContextBundle | None = None,
     ) -> Task:
         """Attempt one draft. Only gateway failures qualify for a retry."""
@@ -292,8 +318,8 @@ class MuseController(Generic[Repository]):
             )
         except ContextDenied:
             return self._fail(task, "context_denied")
-        except GatewayError:
-            return self._retry(task, retry_time)
+        except GatewayError as error:
+            return self._retry(task, retry_time, policy=policy, error=error)
         if not self._valid_result(task, result):
             return self._fail(task, "invalid worker result")
         usage = task.usage + result.usage
