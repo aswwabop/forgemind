@@ -24,9 +24,11 @@ MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 MAX_CONNECTIONS = 8
 MAX_HTTP_CURSOR_BYTES = MAX_CURSOR_BYTES + 65  # separator and SHA-256 in hex
 # JSON reads also work when the console has no registered static assets.
+_ASSET_PATHS = ("/", "/console.css", "/console.js", "/manifest.webmanifest",
+                "/sw.js", "/offline.html", "/icon-192.png", "/icon-512.png")
 ASSETS = MappingProxyType({
     path: asset for path, asset in getattr(_console, "ASSETS", {}).items()
-    if path in ("/", "/console.css", "/console.js")
+    if path in _ASSET_PATHS
 })
 
 
@@ -73,9 +75,22 @@ def _unseal(key: bytes, task_id: str, token: str) -> str:
     return cursor
 
 
-def _query(reads: ReadService, target: str, *, cursor_key: bytes | None = None) -> bytes:
+def _query(reads: ReadService, target: str, *, cursor_key: bytes | None = None,
+           db_path: str | None = None) -> bytes:
     """Direct reads keep repository cursors. HTTP always supplies a private key."""
     path, _, query = target.partition("?")
+    if path == "/v1/agents":
+        _parameters(query, set())
+        from . import agents as _agents
+
+        result = {"providers": _agents.status()}
+        if db_path is not None:
+            with _agents.Supervisor(db_path, read_only=True) as supervisor:
+                result = supervisor.progress()
+        body = json.dumps(result, separators=(",", ":")).encode("ascii")
+        if len(body) > MAX_RESPONSE_BYTES:
+            raise _Problem(413, "response_too_large")
+        return body
     if path == "/v1/graph":
         graph_id = _parameters(query, {"graph_id"}).get("graph_id")
         if graph_id is None:
@@ -131,7 +146,8 @@ class ConsoleServer(ThreadingHTTPServer):
     request_queue_size = MAX_CONNECTIONS
 
     def __init__(self, reads: ReadService, *, port: int = DEFAULT_PORT,
-                 token_env: str = TOKEN_ENV) -> None:
+                 token_env: str = TOKEN_ENV, db_path: str | None = None) -> None:
+        self.db_path = db_path
         if type(port) is not int or not 0 <= port <= 65535:
             raise ValueError("invalid port")
         self._authorization = "Bearer " + _credential(token_env)
@@ -178,17 +194,18 @@ class _Handler(BaseHTTPRequestHandler):
         # The standard access log includes the raw target, even for parse errors.
         pass
 
-    def _respond(self, status, body, content_type="application/json"):
+    def _respond(self, status, body, content_type="application/json", cache="no-store"):
         self.send_response_only(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Connection", "close")
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", cache)
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Cross-Origin-Resource-Policy", "same-origin")
         self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; "
-                         "style-src 'self'; connect-src 'self'; frame-ancestors 'none'; "
+                         "style-src 'self'; connect-src 'self'; img-src 'self'; "
+                         "manifest-src 'self'; worker-src 'self'; frame-ancestors 'none'; "
                          "base-uri 'none'; form-action 'none'")
         if status == 401:
             self.send_header("WWW-Authenticate", "Bearer")
@@ -240,7 +257,7 @@ class _Handler(BaseHTTPRequestHandler):
             raise _Problem(413, "request_too_large")
         return target, headers
 
-    def _get(self) -> tuple[bytes, str]:
+    def _get(self) -> tuple[bytes, str, str]:
         target, headers = self._request()
         if headers.get("host") != self.server.authority:
             raise _Problem(403, "invalid_host")
@@ -252,20 +269,25 @@ class _Handler(BaseHTTPRequestHandler):
         if self.command != "GET":
             raise _Problem(405, "method_not_allowed")
         if target in ASSETS:
-            return ASSETS[target]
+            # Fixed unauthenticated shell: revalidate, but storable by the
+            # service worker. Operator data below stays no-store.
+            body, content_type = ASSETS[target]
+            return body, content_type, "no-cache"
         if not hmac.compare_digest(headers.get("authorization", ""), self.server._authorization):
             raise _Problem(401, "unauthorized")
         if target.startswith("//") or re.search(r"[#\\]|%(?![0-9a-fA-F]{2})", target):
             raise _Problem(400, "invalid_target")
         # Only event requests need the server's per-instance signing key.
         key = self.server._cursor_key if target.partition("?")[0].endswith("/events") else None
-        return _query(self.server.reads, target, cursor_key=key), "application/json"
+        return (_query(self.server.reads, target, cursor_key=key,
+                       db_path=getattr(self.server, "db_path", None)),
+                "application/json", "no-store")
 
     def handle(self):
         self.command = None
         self.request_version = self.default_request_version
         try:
-            body, content_type = self._get()
+            body, content_type, cache = self._get()
         except _Problem as error:
             status, code = error.status, error.code
         except InvalidCursor:
@@ -277,7 +299,7 @@ class _Handler(BaseHTTPRequestHandler):
         except Exception:
             status, code = 503, "read_failed"
         else:
-            self._respond(200, body, content_type)
+            self._respond(200, body, content_type, cache)
             return
         self.connection.settimeout(self.timeout)
         self._respond(status, json.dumps({"error": code}).encode())

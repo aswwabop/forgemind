@@ -53,7 +53,7 @@ class Element {
 
 const nodes = Object.fromEntries([
   'lookup', 'kind', 'key', 'token', 'credential', 'result', 'message',
-  'updated', 'clear', 'refresh', 'load-more'
+  'updated', 'clear', 'refresh', 'load-more', 'agents-btn', 'agents-result'
 ].map(id => [id, new Element(id)]));
 nodes.kind.value = 'task';
 for (const id of ['clear', 'refresh', 'load-more']) nodes[id].hidden = true;

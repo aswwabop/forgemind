@@ -3,7 +3,11 @@
 _HTML = """<!doctype html>
 <html lang="en"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#122e35">
 <title>ForgeMind · Local console</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon-192.png" sizes="192x192" type="image/png">
+<link rel="apple-touch-icon" href="/icon-192.png">
 <link rel="stylesheet" href="/console.css"><script defer src="/console.js"></script>
 </head><body>
 <header><div class="bar">
@@ -26,6 +30,10 @@ _HTML = """<!doctype html>
 <span id="updated"></span><button id="refresh" type="button" hidden>Refresh</button>
 <button id="load-more" type="button" hidden>Load more events</button></div>
 <section id="result" aria-label="Snapshot"></section>
+<h2>Agents</h2>
+<p>Providers configured on this computer (official APIs only; keys never enter the browser). Enter the operator token above, then check status.</p>
+<button id="agents-btn" type="button">Check agent providers</button>
+<section id="agents-result" aria-label="Agent providers"></section>
 </main></body></html>"""
 
 _CSS = """
@@ -473,11 +481,137 @@ _JS = r"""
     updated.textContent = '';
     message.textContent = 'Locked. The token was cleared from this tab.';
   });
+
+  const agentsBtn = document.querySelector('#agents-btn');
+  const agentsResult = document.querySelector('#agents-result');
+  if (agentsBtn) agentsBtn.addEventListener('click', async () => {
+    const tokenValue = token || tokenInput.value;
+    if (!tokenValue) { message.textContent = 'Enter the operator token first.'; return; }
+    try {
+      const data = await get('/v1/agents', undefined, tokenValue, generation);
+      if (!data) return;
+      const rows = (data.providers || []).map((p) => [
+        p.name, p.configured ? 'configured' : 'not configured', p.model || '—', p.auth]);
+      agentsResult.replaceChildren(table(['Provider', 'Status', 'Model', 'Access'], rows, 'Agent providers'));
+    } catch (error) {
+      message.textContent = error instanceof Error ? error.message : 'Request failed.';
+    }
+  });
+
+  // Installable shell only: the worker precaches fixed static assets and
+  // never sees operator data (see /sw.js). Registration failure (plain
+  // HTTP on a non-loopback host, older browser) leaves the console as a
+  // normal web page.
+  if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+    navigator.serviceWorker.register('/sw.js', {scope: '/'}).catch(() => {});
+  }
 })();
 """
+
+_MANIFEST = """{
+  "name": "ForgeMind",
+  "short_name": "ForgeMind",
+  "description": "Local multi-agent orchestration console",
+  "lang": "en",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#122e35",
+  "theme_color": "#122e35",
+  "icons": [
+    {"src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any"},
+    {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any"}
+  ]
+}
+"""
+
+_OFFLINE = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ForgeMind · Offline</title></head><body>
+<h1>ForgeMind is not running</h1>
+<p>The local ForgeMind service on this computer is stopped, so no task data
+is available. Start it with <code>forgemind desktop</code> (or the desktop
+launcher), then reload. Nothing from earlier sessions is shown here.</p>
+</body></html>
+"""
+
+# Service worker: precache only the fixed, unauthenticated shell. API and
+# agent-status responses (/v1/...) are network-only and never written to
+# Cache Storage, so no task data or token-bearing response can persist.
+_SW = """const CACHE = 'forgemind-shell-v1';
+const SHELL = ['/offline.html', '/console.css', '/console.js',
+  '/manifest.webmanifest', '/icon-192.png', '/icon-512.png'];
+self.addEventListener('install', (event) => {
+  event.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL))
+    .then(() => self.skipWaiting()));
+});
+self.addEventListener('activate', (event) => {
+  event.waitUntil(caches.keys().then((keys) => Promise.all(keys
+    .filter((k) => k.startsWith('forgemind-shell-') && k !== CACHE)
+    .map((k) => caches.delete(k)))).then(() => self.clients.claim()));
+});
+self.addEventListener('fetch', (event) => {
+  const url = new URL(event.request.url);
+  if (event.request.method !== 'GET' || url.origin !== self.location.origin) return;
+  if (url.pathname.startsWith('/v1/')) return; // network only, never cached
+  if (event.request.mode === 'navigate') {
+    event.respondWith(fetch(event.request)
+      .catch(() => caches.match('/offline.html')));
+    return;
+  }
+  if (SHELL.includes(url.pathname)) {
+    event.respondWith(caches.match(url.pathname).then((hit) => hit ||
+      fetch(event.request).then((response) => {
+        if (response.ok && !response.redirected) {
+          const copy = response.clone();
+          caches.open(CACHE).then((c) => c.put(url.pathname, copy));
+        }
+        return response;
+      })));
+  }
+});
+"""
+
+
+def _icon_png(size: int) -> bytes:
+    """Deterministic stdlib PNG: dark rounded square, mint forge mark."""
+    import struct
+    import zlib
+
+    bg = (18, 46, 53)
+    fg = (113, 227, 191)
+    rows = []
+    for y in range(size):
+        row = bytearray()
+        for x in range(size):
+            # Triangle outline + centre stem, matching the console logo.
+            nx, ny = x / size, y / size
+            on_top = abs(ny - 0.18) < 0.035 and 0.12 < nx < 0.88
+            on_left = abs(nx - (0.12 + (ny - 0.18) * 0.53)) < 0.035 and 0.18 <= ny <= 0.88
+            on_right = abs(nx - (0.88 - (ny - 0.18) * 0.53)) < 0.035 and 0.18 <= ny <= 0.88
+            on_stem = abs(nx - 0.5) < 0.03 and 0.18 <= ny <= 0.88
+            on_bar = abs(ny - 0.48) < 0.03 and 0.28 < nx < 0.72
+            row += bytes(fg if (on_top or on_left or on_right or on_stem or on_bar) else bg)
+        rows.append(b"\x00" + bytes(row))
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return (struct.pack(">I", len(data)) + kind + data
+                + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF))
+
+    ihdr = struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
+            + chunk(b"IDAT", zlib.compress(b"".join(rows), 9))
+            + chunk(b"IEND", b""))
+
 
 ASSETS = {
     "/": (_HTML.encode("utf-8"), "text/html; charset=utf-8"),
     "/console.css": (_CSS.encode("utf-8"), "text/css; charset=utf-8"),
     "/console.js": (_JS.encode("utf-8"), "text/javascript; charset=utf-8"),
+    "/manifest.webmanifest": (_MANIFEST.encode("utf-8"), "application/manifest+json"),
+    "/sw.js": (_SW.encode("utf-8"), "text/javascript; charset=utf-8"),
+    "/offline.html": (_OFFLINE.encode("utf-8"), "text/html; charset=utf-8"),
+    "/icon-192.png": (_icon_png(192), "image/png"),
+    "/icon-512.png": (_icon_png(512), "image/png"),
 }

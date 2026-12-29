@@ -145,3 +145,28 @@ ForgeMind 同时以 agent 技能包形式提供，位于 `skill/forgemind/`
 运行时只依赖 Python 3.10+ 标准库，离线脚本运行无需 API 密钥。
 本技能包免费上架，作为第一次上架体验收集真实反馈；
 审查门检查的是流程规则，不保证模型输出内容正确。
+
+## Desktop app / 桌面软件
+
+```bash
+forgemind desktop            # local login token printed once; opens the panel
+forgemind agents list        # provider status, no secrets
+forgemind agents ask ollama "draft a plan"   # Muse assigns + supervises
+```
+
+The console installs as a PWA where the browser supports it (standalone
+window, offline shell; task/agent data is never cached). Providers
+(OpenAI, Anthropic, Google, Ollama, an operator-configured relay) are
+reached only through official APIs with your own keys from the
+environment — consumer subscriptions and web sessions are never reused,
+and Muse (Meta) has no public third-party API, so it stays an external
+official product while ForgeMind's Muse controller assigns and supervises
+the other agents. Design and compliance boundary:
+[docs/app-design.md](docs/app-design.md).
+
+桌面端用 `forgemind desktop` 启动（或双击 `scripts/launch-forgemind.sh` /
+`.cmd`），本地登录令牌只在启动终端显示一次，粘贴到面板即可；浏览器支持时
+可安装为独立窗口 PWA，离线只显示外壳、绝不缓存任务数据。各 agent 只通过
+官方 API 用主人自己的 key 接入，不盗用订阅会话；Muse 暂无公开第三方 API，
+由 ForgeMind 内部 Muse 控制器分配任务、统计进度、监督执行。详见
+[docs/app-design.md](docs/app-design.md)。

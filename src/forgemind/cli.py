@@ -4984,19 +4984,69 @@ def _coordination(argv: list[str]) -> int:
         return fail("coordination_db_unavailable")
 
 
+def _agents(argv: list[str]) -> int:
+    """List providers, or assign one task under Muse supervision."""
+    import os
+
+    from . import agents
+
+    parser = argparse.ArgumentParser(
+        prog="forgemind agents", allow_abbrev=False,
+        description="Official-API agent providers; keys come from the "
+                    "environment and are never stored or printed.")
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("list", allow_abbrev=False, help="provider status (no secrets)")
+    ask_parser = sub.add_parser("ask", allow_abbrev=False,
+                                help="assign one task to a provider")
+    ask_parser.add_argument("provider", help="openai|anthropic|gemini|ollama|relay")
+    ask_parser.add_argument("prompt", nargs="+")
+    ask_parser.add_argument("--db", default="forgemind.db",
+                            help="supervision ledger database")
+    ask_parser.add_argument("--label", default="")
+    args = parser.parse_args(argv)
+    if args.command == "list":
+        print(json.dumps({"providers": agents.status()}, indent=2))
+        return 0
+    # Interactive fallback: prompt for the key without echo, keep it only
+    # in this process. Never accept a key as a command-line argument.
+    env = dict(os.environ)
+    info = agents.provider(args.provider)
+    if info.key_env and not env.get(info.key_env) and sys.stdin.isatty():
+        import getpass
+
+        env[info.key_env] = getpass.getpass(f"{info.name} API key (not stored): ")
+    try:
+        with agents.Supervisor(args.db) as supervisor:
+            result = supervisor.assign(args.provider, " ".join(args.prompt),
+                                       label=args.label, env=env)
+    except agents.AgentError as exc:
+        print(json.dumps({"error": str(exc)}), file=sys.stderr)
+        return 1
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
+
+
+
 def main(argv: list[str] | None = None) -> int:
     """Serve the local console or run one task and print its snapshot."""
     if argv is None:
         argv = sys.argv[1:]
     if argv[:1] == ["serve"]:
         return _serve(argv[1:])
+    if argv[:1] == ["desktop"]:
+        from .desktop import main as _desktop
+
+        return _desktop(argv[1:])
+    if argv[:1] == ["agents"]:
+        return _agents(argv[1:])
     if argv[:1] == ["conformance"]:
         return _conformance(argv[1:])
     if argv[:1] == ["coordination"]:
         return _coordination(argv[1:])
     parser = argparse.ArgumentParser(
         prog="forgemind",
-        epilog="Local console: forgemind serve --help; "
+        epilog="Desktop app: forgemind desktop --help; agents: forgemind agents --help; "
+               "local console: forgemind serve --help; "
                "conformance gate: forgemind conformance --help; "
                "coordination DB: forgemind coordination --help")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")

@@ -76,7 +76,7 @@ class HttpContracts(unittest.TestCase):
 
     def get(
         self, target, *, authorized=True, origin=None, stream=None,
-        content_type="application/json",
+        content_type="application/json", cache="no-store",
     ):
         self.assertNotIn("synthetic-operator", target)
         lines = ["GET " + target + " HTTP/1.1", "Host: " + self.server.authority]
@@ -99,7 +99,7 @@ class HttpContracts(unittest.TestCase):
         with HTTPResponse(peer) as reply:
             reply.begin()
             self.assertEqual(reply.getheader("Content-Type"), content_type)
-            self.assertEqual(reply.getheader("Cache-Control"), "no-store")
+            self.assertEqual(reply.getheader("Cache-Control"), cache)
             self.assertEqual(reply.getheader("X-Content-Type-Options"), "nosniff")
             self.assertEqual(reply.getheader("Referrer-Policy"), "no-referrer")
             self.assertEqual(reply.getheader("Cross-Origin-Resource-Policy"), "same-origin")
@@ -112,12 +112,19 @@ class HttpContracts(unittest.TestCase):
             "/": "text/html; charset=utf-8",
             "/console.css": "text/css; charset=utf-8",
             "/console.js": "text/javascript; charset=utf-8",
+            "/manifest.webmanifest": "application/manifest+json",
+            "/sw.js": "text/javascript; charset=utf-8",
+            "/offline.html": "text/html; charset=utf-8",
+            "/icon-192.png": "image/png",
+            "/icon-512.png": "image/png",
         }
         self.assertEqual(set(ASSETS), set(expected))
         for path, mime in expected.items():
             with self.subTest(path=path):
+                # Fixed shell is no-cache (service-worker storable);
+                # operator data remains no-store (asserted elsewhere).
                 status, body = self.get(
-                    path, authorized=False, content_type=mime
+                    path, authorized=False, content_type=mime, cache="no-cache"
                 )
                 self.assertEqual(status, 200)
                 self.assertTrue(body)
